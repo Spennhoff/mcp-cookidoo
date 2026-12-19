@@ -86,6 +86,35 @@ MAX_RAW_JSON = 20 * 1024 * 1024  # bytes: a response for the backup larger than 
 MAX_COLLECTION_PAGES = 100
 LOGIN_BACKOFF = 60  # seconds a refused automatic login is not retried (no account lockout)
 
+# Local fix (2026-12-19): Cookidoo answers 400 to a custom-recipe PATCH that carries several
+# content fields at once, but accepts them one group at a time. "workStatus" and
+# "recipeMetadata" are left out: Cookidoo counts them as sharing the recipe and blocks
+# sharing for 24 h after a few calls (429). Ingredients go before the steps that link to them.
+_PATCH_GROUPS = (
+    ("name",),
+    ("image", "isImageOwnedByUser"),
+    ("tools",),
+    ("yield", "prepTime", "cookTime", "totalTime"),
+    ("ingredients",),
+    ("instructions",),
+    ("hints",),
+)
+
+
+async def _patch_custom_recipe_in_groups(
+    self: Cookidoo, recipe_id: str, payload: Any, operation: str
+) -> None:
+    for group in _PATCH_GROUPS:
+        part = {key: payload[key] for key in group if key in payload}
+        if group[0] == "image" and part.get("image") is None:
+            continue  # no image yet: nothing to keep
+        if part:
+            await _ORIGINAL_PATCH(self, recipe_id, cast(Any, part), operation)
+
+
+_ORIGINAL_PATCH = Cookidoo._patch_custom_recipe
+Cookidoo._patch_custom_recipe = _patch_custom_recipe_in_groups  # type: ignore[method-assign]
+
 
 def pick_device(devices: list[str]) -> Device | None:
     """
