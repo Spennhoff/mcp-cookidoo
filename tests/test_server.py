@@ -4,13 +4,18 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
 import pytest
-from cookidoo_api import Cookidoo, CookidooLocalizationConfig
+from cookidoo_api import Cookidoo, CookidooLocalizationConfig, CookidooRequestException
 from fastmcp import Client
 from fastmcp.exceptions import ToolError
 from yarl import URL
 
 import server
-from cookidoo_service import CookidooService, CookidooSettings, load_cookidoo_settings
+from cookidoo_service import (
+    CookidooService,
+    CookidooSettings,
+    RecipeStubError,
+    load_cookidoo_settings,
+)
 from guided import to_instruction
 from schemas import CustomRecipe, Step
 
@@ -57,8 +62,11 @@ async def test_server_reports_project_version():
 
 
 async def test_generate_recipe_structure_round_trips_to_upload(service):
-    service.create_custom_recipe.return_value = SimpleNamespace(
-        name="Cookies", id="01ABC", url="https://cookidoo.fr/created-recipes/fr-FR/01ABC"
+    service.create_custom_recipe.return_value = (
+        SimpleNamespace(
+            name="Cookies", id="01ABC", url="https://cookidoo.fr/created-recipes/fr-FR/01ABC"
+        ),
+        None,
     )
     generated = await call(
         "generate_recipe_structure",
@@ -79,7 +87,10 @@ async def test_generate_recipe_structure_round_trips_to_upload(service):
 
 async def test_upload_and_update_show_the_rendered_german_steps(service, monkeypatch):
     service.settings = CookidooSettings(email="a@b.c", password="x", country="ch", language="de-CH")
-    service.create_custom_recipe.return_value = SimpleNamespace(name="Suppe", id="01X", url="u")
+    service.create_custom_recipe.return_value = (
+        SimpleNamespace(name="Suppe", id="01X", url="u"),
+        None,
+    )
     service.update_custom_recipe.return_value = SimpleNamespace(name="Suppe", id="01X", url="u")
     recipe = {
         **RECIPE,
@@ -299,17 +310,98 @@ async def test_service_reads_raw_steps(monkeypatch):
     assert "customer-recipe.full" in request.await_args.kwargs["headers"]["ACCEPT"]
 
 
-async def test_service_sends_settings_in_account_language(monkeypatch):
-    api = SimpleNamespace(create_custom_recipe=AsyncMock(), update_custom_recipe=AsyncMock())
-    svc = CookidooService(CookidooSettings(email="a@b.c", password="x", language="fr-FR"))
+def fake_create_api(tools=("TM6",), recipe_id="01NEW"):
+    """A cookidoo-api client whose create POST returns recipe_id and whose recipes have tools."""
+    filled = SimpleNamespace(name="Soupe", id=recipe_id, url="u", tools=list(tools))
+    return SimpleNamespace(
+        _ensure_endpoints=AsyncMock(),
+        api_endpoint=URL("https://cookidoo.fr"),
+        _path=lambda name: "created-recipes/{language}",
+        localization=CookidooLocalizationConfig(country_code="fr", language="fr-FR"),
+        _request_json=AsyncMock(return_value={"recipeId": recipe_id}),
+        _patch_custom_recipe=AsyncMock(),
+        update_custom_recipe=AsyncMock(return_value=filled),
+        create_custom_recipe=AsyncMock(),
+    )
+
+
+def service_with(monkeypatch, api, language="fr-FR"):
+    svc = CookidooService(CookidooSettings(email="a@b.c", password="x", language=language))
     monkeypatch.setattr(svc, "client", AsyncMock(return_value=api))
+    return svc
+
+
+async def test_service_sends_settings_in_account_language(monkeypatch):
+    api = fake_create_api()
+    svc = service_with(monkeypatch, api)
     recipe = CustomRecipe(name="Soupe", ingredients=["1 oignon"], steps=["Éplucher.", SAUTE])
     await svc.create_custom_recipe(recipe)
     await svc.update_custom_recipe("01ABC", recipe)
     expected = ["Éplucher.", to_instruction(Step(**SAUTE), "fr-FR")]
     assert expected[1].text == "Faire revenir l'oignon 3 min/120°C/vitesse 1."
-    assert api.create_custom_recipe.await_args.args[0].instructions == expected
-    assert api.update_custom_recipe.await_args.args[1].instructions == expected
+    for call_ in api.update_custom_recipe.await_args_list:
+        assert call_.args[1].instructions == expected
+
+
+SOUPE = CustomRecipe(name="Soupe", ingredients=["1 oignon"], steps=["Éplucher."], servings=2)
+
+
+async def test_create_fills_the_empty_recipe_like_update(monkeypatch):
+    api = fake_create_api(tools=["TM7"])
+    svc = service_with(monkeypatch, api)
+    created, note = await svc.create_custom_recipe(SOUPE, "TM7")
+    assert created.id == "01NEW" and note is None
+    method, url = api._request_json.await_args.args[:2]
+    assert method == "post" and str(url) == "https://cookidoo.fr/created-recipes/fr-FR"
+    assert api._request_json.await_args.kwargs["json"] == {"recipeName": "Soupe"}
+    api.create_custom_recipe.assert_not_awaited()  # never the library's create
+    recipe_id, update = api.update_custom_recipe.await_args.args
+    assert recipe_id == "01NEW" and update.serving_size == 2
+    assert update.tools is None  # the device the empty recipe has is kept
+    api._patch_custom_recipe.assert_not_awaited()  # the device is already right
+
+
+async def test_create_sets_a_different_device_last_and_alone(monkeypatch):
+    api = fake_create_api(tools=["TM6"])
+    svc = service_with(monkeypatch, api)
+    created, note = await svc.create_custom_recipe(SOUPE, "TM7")
+    assert note is None and created.tools == ["TM7"]
+    recipe_id, payload, _ = api._patch_custom_recipe.await_args.args
+    assert recipe_id == "01NEW" and payload == {"tools": ["TM7"]}
+
+
+async def test_a_refused_device_is_a_note_not_a_failure(monkeypatch):
+    api = fake_create_api(tools=["TM6"])
+    api._patch_custom_recipe.side_effect = CookidooRequestException("refused")
+    svc = service_with(monkeypatch, api)
+    created, note = await svc.create_custom_recipe(SOUPE, "TM7")
+    assert created.id == "01NEW" and note is not None
+    assert "complete" in note and "TM7" in note and "refused" in note
+
+
+async def test_a_failed_fill_names_the_empty_recipe(monkeypatch):
+    api = fake_create_api()
+    api.update_custom_recipe.side_effect = CookidooRequestException("Update failed")
+    svc = service_with(monkeypatch, api)
+    with pytest.raises(RecipeStubError) as caught:
+        await svc.create_custom_recipe(SOUPE, "TM7")
+    assert caught.value.recipe_id == "01NEW"
+    assert "update_custom_recipe (recipe_id=01NEW)" in str(caught.value)
+    assert isinstance(caught.value.__cause__, CookidooRequestException)
+
+
+async def test_upload_reports_the_empty_recipe_and_the_device_note(service):
+    service.create_custom_recipe.side_effect = RecipeStubError("01NEW", ValueError("400"))
+    with pytest.raises(ToolError, match="empty recipe 01NEW"):
+        await call("upload_custom_recipe", recipe_json=json.dumps(RECIPE))
+    service.create_custom_recipe.side_effect = None
+    service.create_custom_recipe.return_value = (
+        SimpleNamespace(name="Cookies", id="01NEW", url="u"),
+        "Note: check the device.",
+    )
+    assert "Note: check the device." in await call(
+        "upload_custom_recipe", recipe_json=json.dumps(RECIPE)
+    )
 
 
 @pytest.mark.parametrize(

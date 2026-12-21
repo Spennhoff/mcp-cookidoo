@@ -506,7 +506,7 @@ async def test_upload_creates_the_recipe_for_the_resolved_device(fake, editor_pa
 
     async def create(recipe, device):
         created.append(device)
-        return SimpleNamespace(name=recipe.name, id="01NEW", url="https://cookidoo.example/x")
+        return SimpleNamespace(name=recipe.name, id="01NEW", url="https://cookidoo.example/x"), None
 
     monkeypatch.setattr(server._cookidoo_service, "create_custom_recipe", create)
     recipe_json = (await generate(device="TM7")).content[0].text
