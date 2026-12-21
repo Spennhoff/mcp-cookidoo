@@ -85,6 +85,7 @@ class FakeCookidoo:
             )
             for d in plan["days"]
         ]
+        self.cooking_history = load("cooking_history")
         self.page_size = 10
         self._next_id = 0
 
@@ -133,8 +134,12 @@ class FakeCookidoo:
     def _path(self, name):
         return {"customer-recipes:recipe-create": "created-recipes/{language}"}[name]
 
+    cooking_history: object = None  # set from the fixture in __init__
+
     async def _request_json(self, method, url, operation, **kwargs):
         self._call("_request_json", method, str(url), kwargs)
+        if "cooking-history" in str(url):
+            return self.cooking_history
         return self.signature_response
 
     async def _patch_custom_recipe(self, recipe_id, payload, operation):
@@ -350,7 +355,12 @@ def fake(monkeypatch) -> FakeCookidoo:
     async def client():
         return api
 
+    async def discover(session, api_endpoint):
+        api._call("discover_cooking_history_path")
+        return "organize/{language}/api/cooking-history"
+
     monkeypatch.setattr(svc, "client", client)
+    monkeypatch.setattr(cookidoo_service, "discover_cooking_history_path", discover)
     monkeypatch.setattr(server, "_cookidoo_service", svc)
     return api
 

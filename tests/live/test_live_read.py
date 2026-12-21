@@ -27,6 +27,11 @@ async def test_account_and_devices(live: LiveService):
     assert devices.startswith(("- TM", "No Thermomix"))
 
 
+async def test_cooking_history(live: LiveService):
+    text = await call(live, "get_cooking_history", limit=1)
+    assert text.startswith(("Cooked ", "Nothing cooked")), "unexpected cooking history"
+
+
 async def test_search_and_details(live: LiveService, catalog_recipe: str):
     found = await call(live, "search_recipes", query="Risotto", max_results=3)
     assert "ID:" in found

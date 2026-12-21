@@ -18,7 +18,7 @@ import os
 import re
 import time
 from dataclasses import dataclass, replace
-from datetime import date
+from datetime import UTC, date, datetime
 from typing import Any, cast
 from urllib.parse import parse_qs, urlparse
 
@@ -48,6 +48,7 @@ from cookidoo_api.helpers import (
     get_localization_options,
 )
 from cookidoo_api.types import CookidooCalendarDay
+from cookidoo_api.well_known import WELL_KNOWN_HOME_PATH, _fetch_service_links, _normalize_href
 from dotenv import load_dotenv
 from yarl import URL
 
@@ -179,6 +180,79 @@ def _register_tokens(auth: CookidooAuthData) -> None:
     register_secret(auth.refresh_token)
 
 
+COOKING_HISTORY_REL = "organize:api-cooking-history"
+COOKING_HISTORY_SHAPE = "organize/{language}/api/cooking-history"
+
+
+@dataclass(frozen=True)
+class CookingHistoryEntry:
+    """One recipe cooked on the account, as listed in Cookidoo's cooking history."""
+
+    cooked_at: datetime | None
+    recipe_id: str
+    title: str
+    type: str  # "VORWERK" (catalogue) or "CUSTOMER" (custom recipe)
+
+    @property
+    def is_custom(self) -> bool:
+        return self.type.upper() == "CUSTOMER"
+
+
+def parse_timestamp(value: object) -> datetime | None:
+    """An ISO 8601 timestamp from Cookidoo, timezone-aware (UTC if it names none)."""
+    if not isinstance(value, str) or not value:
+        return None
+    try:
+        parsed = datetime.fromisoformat(value)
+    except ValueError:
+        return None
+    return parsed if parsed.tzinfo else parsed.replace(tzinfo=UTC)
+
+
+def parse_cooking_history(data: object) -> list[CookingHistoryEntry]:
+    """The entries of Cookidoo's cooking history response, newest first."""
+    raw = data.get("entries") if isinstance(data, dict) else None
+    if not isinstance(raw, list):
+        raise CookidooRequestException("Unexpected cooking history response")
+    entries = []
+    for item in raw:
+        if not isinstance(item, dict):
+            continue
+        recipe, details = item.get("recipe"), item.get("details")
+        recipe = recipe if isinstance(recipe, dict) else {}
+        details = details if isinstance(details, dict) else {}
+        recipe_id = recipe.get("id")
+        if not isinstance(recipe_id, str) or not recipe_id:
+            continue
+        entries.append(
+            CookingHistoryEntry(
+                cooked_at=parse_timestamp(details.get("timestamp")),
+                recipe_id=recipe_id,
+                title=str(recipe.get("title") or ""),
+                type=str(recipe.get("type") or ""),
+            )
+        )
+    oldest = datetime.min.replace(tzinfo=UTC)
+    return sorted(entries, key=lambda e: e.cooked_at or oldest, reverse=True)
+
+
+async def discover_cooking_history_path(session: ClientSession | None, api_endpoint: URL) -> str:
+    """
+    The cooking history path template, from the organize service's .well-known/home.
+
+    cookidoo-api does not resolve this rel, so it is looked up here the same way the library
+    resolves its own rels (no hardcoded fallback).
+    """
+    if session is None:
+        raise CookidooRequestException("Not connected to Cookidoo")
+    links = await _fetch_service_links(session, api_endpoint / "organize" / WELL_KNOWN_HOME_PATH)
+    href = (links or {}).get(COOKING_HISTORY_REL)
+    path = _normalize_href(href, COOKING_HISTORY_SHAPE) if href else None
+    if not path:
+        raise CookidooRequestException("Cookidoo does not list its cooking history endpoint")
+    return path
+
+
 class MoveError(Exception):
     """A meal-plan move failed after the recipe was added to the new day."""
 
@@ -276,6 +350,7 @@ class CookidooService:
         self.settings = settings
         self._api_client: Cookidoo | None = None
         self._session: ClientSession | None = None
+        self._cooking_history_path: str | None = None
         self._lock = asyncio.Lock()
         self._catalog: ModeCatalog | None = None
         self._catalog_time = 0.0
@@ -856,6 +931,23 @@ class CookidooService:
     async def clear_shopping_list(self) -> None:
         api = await self.client()
         await api.clear_shopping_list()
+
+    # --- Cooking history -------------------------------------------------------------------
+
+    async def cooking_history(self) -> list[CookingHistoryEntry]:
+        """The recipes cooked on the account, newest first. Only reads (one GET)."""
+        api = await self.client()
+        if self._cooking_history_path is None:
+            self._cooking_history_path = await discover_cooking_history_path(
+                self._session, api.api_endpoint
+            )
+        url = api.api_endpoint / self._cooking_history_path.format(
+            language=api.localization.language
+        )
+        result = await api._request_json(
+            "get", url, "loading cooking history", headers={"ACCEPT": "application/json"}
+        )
+        return parse_cooking_history(result)
 
     # --- Meal plan -------------------------------------------------------------------------
 
