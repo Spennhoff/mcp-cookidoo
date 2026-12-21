@@ -2,6 +2,12 @@
 
 ## [Unreleased]
 
+### Added
+- **Cooking history**: `get_cooking_history` lists the recipes cooked on the account
+  (Cookidoo's cooking history, as in the app), newest first, with time, title, recipe ID and
+  type (Cookidoo or custom recipe). `since` (date or ISO timestamp) and `limit` narrow it down.
+  Read only: one GET to the endpoint Cookidoo lists as `organize:api-cooking-history`
+
 ## [2.3.1] - 2026-12-05
 
 ### Fixed
