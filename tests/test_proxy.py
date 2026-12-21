@@ -112,7 +112,7 @@ async def test_login_goes_through_the_proxy(offline, monkeypatch):
     # The first login request is the OIDC discovery on Vorwerk's login host
     assert p.lines == [f"CONNECT {CIAM}:443 HTTP/1.1"]
     message = str(tool_error("Connection failed", caught.value))
-    assert f"ClientHttpProxyError to {CIAM}:443" in message
+    assert f"ClientHttpProxyError 403 to {CIAM}:443" in message
     assert EMAIL not in message and PASSWORD not in message
 
 
@@ -160,14 +160,14 @@ async def test_timeouts_name_their_host(offline):
     assert network_cause(error) == f"{type(caught.value).__name__} to 127.0.0.1:{port}"
 
 
-def test_network_cause_shows_only_class_and_host():
+def test_network_cause_shows_only_class_status_and_host():
     url = URL(f"https://cookidoo.ch/profile/de-CH/login?email={EMAIL}&password={PASSWORD}")
     info = RequestInfo(url, "GET", CIMultiDictProxy(CIMultiDict()), url)
     error = RuntimeError("wrapped")
     error.__cause__ = ClientResponseError(info, (), status=502, message=f"bad {EMAIL}")
-    assert network_cause(error) == "ClientResponseError to cookidoo.ch:443"
+    assert network_cause(error) == "ClientResponseError 502 to cookidoo.ch:443"
     message = str(tool_error("Search failed", error))
-    assert message == "Search failed: wrapped (ClientResponseError to cookidoo.ch:443)"
+    assert message == "Search failed: wrapped (ClientResponseError 502 to cookidoo.ch:443)"
 
 
 def test_errors_without_a_network_cause_are_unchanged():

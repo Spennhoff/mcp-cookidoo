@@ -418,13 +418,14 @@ async def upload_custom_recipe(recipe_json: str, device: Device | None = None) -
     recipe = _parse_recipe_json(recipe_json)
     resolved, notes = await _check_device(recipe, device)
     try:
-        created = await _get_service().create_custom_recipe(recipe, resolved)
+        created, device_note = await _get_service().create_custom_recipe(recipe, resolved)
     except Exception as e:
         raise tool_error("Upload failed", e) from e
     steps = rendered_steps(recipe, _get_service().settings.language)
     return (
         f"Recipe '{created.name}' created for the {resolved}.\nRecipe ID: {created.id}\n"
-        f"URL: {created.url}\n" + "\n".join([*notes, steps])
+        f"URL: {created.url}\n"
+        + "\n".join([*notes, *([device_note] if device_note else []), steps])
     )
 
 

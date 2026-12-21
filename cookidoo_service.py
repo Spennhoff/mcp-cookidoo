@@ -30,7 +30,6 @@ from cookidoo_api import (
     CookidooAuthException,
     CookidooCollection,
     CookidooConfig,
-    CookidooCreateCustomRecipe,
     CookidooCustomRecipe,
     CookidooDevice,
     CookidooIngredientItem,
@@ -41,7 +40,6 @@ from cookidoo_api import (
     CookidooSubscription,
     CookidooUpdateCustomRecipe,
     CookidooUserInfo,
-    ThermomixMachineType,
 )
 from cookidoo_api.const import CUSTOM_RECIPES_PATH_ACCEPT
 from cookidoo_api.helpers import (
@@ -114,6 +112,18 @@ async def _patch_custom_recipe_in_groups(
 
 _ORIGINAL_PATCH = Cookidoo._patch_custom_recipe
 Cookidoo._patch_custom_recipe = _patch_custom_recipe_in_groups  # type: ignore[method-assign]
+
+
+class RecipeStubError(Exception):
+    """Cookidoo created the empty recipe, but filling it failed."""
+
+    def __init__(self, recipe_id: str, error: BaseException):
+        self.recipe_id = recipe_id
+        super().__init__(
+            f"Cookidoo created the empty recipe {recipe_id}, but filling it failed ({error}). "
+            f"Fill it with update_custom_recipe (recipe_id={recipe_id}) or delete it with "
+            "delete_custom_recipe."
+        )
 
 
 def pick_device(devices: list[str]) -> Device | None:
@@ -451,23 +461,49 @@ class CookidooService:
 
     async def create_custom_recipe(
         self, recipe: CustomRecipe, device: Device = DEFAULT_DEVICE
-    ) -> CookidooCustomRecipe:
-        """Create a brand new custom recipe on the user's account, for the given device."""
+    ) -> tuple[CookidooCustomRecipe, str | None]:
+        """
+        Create a brand new custom recipe on the user's account, for the given device.
+
+        Returns the recipe and a note for the user, or None. Local fix (2026-12-21): the
+        library's create sends the device and its own serving unit straight after creating
+        the empty recipe, and Cookidoo refused that, leaving an empty recipe behind. Now the
+        empty recipe is filled the same way as update_custom_recipe (which keeps the device
+        and unit Cookidoo set), and the device is set last, on its own, only if it differs.
+        """
         api = await self.client()
-        return await api.create_custom_recipe(
-            CookidooCreateCustomRecipe(
-                name=recipe.name,
-                ingredients=recipe.ingredients,
-                instructions=[
-                    to_instruction(step, self.settings.language) for step in recipe.steps
-                ],
-                serving_size=recipe.servings,
-                active_time=recipe.prep_time * 60,
-                total_time=recipe.total_time * 60,
-                tools=[ThermomixMachineType(device)],
-                hints=recipe.hints or [],
-            )
+        await api._ensure_endpoints()
+        url = api.api_endpoint / api._path("customer-recipes:recipe-create").format(
+            **api.localization.__dict__
         )
+        created: Any = await api._request_json(
+            "post",
+            url,
+            "create custom recipe",
+            json={"recipeName": recipe.name},
+            headers={"CONTENT-TYPE": "application/json"},
+        )
+        recipe_id = created.get("recipeId") if isinstance(created, dict) else None
+        if not isinstance(recipe_id, str) or not recipe_id:
+            raise CookidooRequestException("Cookidoo returned no ID for the new recipe")
+        try:
+            filled = await self.update_custom_recipe(recipe_id, recipe)
+        except Exception as e:
+            raise RecipeStubError(recipe_id, e) from e
+        if device in [str(tool) for tool in filled.tools]:
+            return filled, None
+        try:
+            await api._patch_custom_recipe(
+                recipe_id, cast(Any, {"tools": [device]}), "set custom recipe device"
+            )
+        except Exception as e:
+            reason = redact(str(e))
+            return filled, (
+                f"Note: the recipe is complete, but Cookidoo refused to set the device to "
+                f"{device} ({reason}). Please check the device on Cookidoo."
+            )
+        filled.tools = [device]
+        return filled, None
 
     async def update_custom_recipe(
         self, recipe_id: str, recipe: CustomRecipe

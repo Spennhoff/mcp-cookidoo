@@ -112,8 +112,9 @@ def network_cause(error: BaseException) -> str | None:
     """
     The network error behind a failed call, as "<class> to <host>:<port>", or None.
 
-    Walks the exception's causes. Only the class name and the host:port are used, never
-    the URL path or query, headers or messages, which can carry the email or tokens.
+    An HTTP error answer also shows its status ("ClientResponseError 400 to ...").
+    Walks the exception's causes. Only the class name, the status and the host:port are used,
+    never the URL path or query, headers or messages, which can carry the email or tokens.
     """
     seen: set[int] = set()
     current: BaseException | None = error
@@ -121,7 +122,8 @@ def network_cause(error: BaseException) -> str | None:
         seen.add(id(current))
         if isinstance(current, (ClientError, OSError)):  # TimeoutError is an OSError
             host = _host_of(current)
-            return type(current).__name__ + (f" to {host}" if host else "")
+            status = f" {current.status}" if isinstance(current, ClientResponseError) else ""
+            return type(current).__name__ + status + (f" to {host}" if host else "")
         current = current.__cause__ or current.__context__
     return None
 
