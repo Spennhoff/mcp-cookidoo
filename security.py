@@ -14,7 +14,7 @@ from collections.abc import Iterable
 from typing import Any
 from urllib.parse import quote, quote_plus, urlsplit
 
-from aiohttp import ClientError, ClientResponseError, TraceConfig
+from aiohttp import ClientError, ClientResponse, ClientResponseError, TraceConfig
 from fastmcp.exceptions import ToolError
 
 MASK = "***"
@@ -93,6 +93,52 @@ def failure_host_trace() -> TraceConfig:
     trace.on_request_exception.append(on_exception)
     trace.freeze()
     return trace
+
+
+# Set on an HTTP error by AnswerKeepingResponse: the body of the answer, not yet redacted
+_ANSWER_ATTR = "_cookidoo_answer"
+MAX_ANSWER = 200
+
+# In an answer's text: e-mail addresses, and anything long enough to be a token
+_EMAIL = re.compile(r"[^\s\"'<>@:=]+@[^\s\"'<>@]+")
+_TOKEN_LIKE = re.compile(r"[A-Za-z0-9._~+/=%-]{24,}")
+
+
+class AnswerKeepingResponse(ClientResponse):
+    """
+    A response that puts its body, once read, on the exception raise_for_status() raises.
+
+    aiohttp's exception has only the status, and cookidoo-api drops the body, which says why
+    Cookidoo refused a request. Only show it through answer_excerpt().
+    """
+
+    _answer: str | None = None
+
+    async def text(self, encoding: str | None = None, errors: str = "strict") -> str:
+        self._answer = await super().text(encoding, errors)
+        return self._answer
+
+    def raise_for_status(self) -> None:
+        try:
+            super().raise_for_status()
+        except ClientResponseError as e:
+            setattr(e, _ANSWER_ATTR, self._answer)
+            raise
+
+
+def answer_excerpt(error: BaseException | None) -> str | None:
+    """
+    The start of the answer behind an HTTP error, on one line and without secrets, or None.
+
+    Web pages (a proxy's or a login page) are left out: they explain nothing.
+    """
+    answer = getattr(error, _ANSWER_ATTR, None)
+    if not isinstance(answer, str) or answer.lstrip().startswith("<"):
+        return None
+    # Mask first, cut last: half a secret would no longer be recognised
+    text = _TOKEN_LIKE.sub(MASK, _EMAIL.sub(MASK, redact(answer)))
+    text = " ".join("".join(c if c.isprintable() else " " for c in text).split())
+    return text[:MAX_ANSWER] + "…" if len(text) > MAX_ANSWER else text or None
 
 
 def _host_of(error: BaseException) -> str | None:
