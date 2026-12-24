@@ -7,12 +7,14 @@ and can be told to fail. Fixtures contain no real names, e-mail addresses or IDs
 """
 
 import json
+import socket
 from dataclasses import replace
 from datetime import date
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 
+import aiohttp
 import pytest
 from cookidoo_api import CookidooLocalizationConfig, CookidooRequestException, ThermomixMachineType
 from cookidoo_api.types import (
@@ -331,6 +333,25 @@ def _no_real_cookidoo(request, monkeypatch):
     """Unit tests never reach Cookidoo: only tests marked live may open a real session."""
     if request.node.get_closest_marker("live") is None:
         monkeypatch.setattr(cookidoo_service, "ClientSession", _NoNetwork)
+
+
+PROXY_VARS = ("HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy", "NO_PROXY", "no_proxy")
+
+
+@pytest.fixture
+def offline(monkeypatch):
+    """Real aiohttp sessions, but name lookups fail: a request that skips the proxy can't leave."""
+    for name in PROXY_VARS:
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setattr(cookidoo_service, "ClientSession", aiohttp.ClientSession)
+    real = socket.getaddrinfo
+
+    def local_only(host, *args, **kwargs):
+        if host not in ("127.0.0.1", "localhost", "::1"):
+            raise socket.gaierror(socket.EAI_NONAME, f"offline test: no lookup of {host}")
+        return real(host, *args, **kwargs)
+
+    monkeypatch.setattr(socket, "getaddrinfo", local_only)
 
 
 SECRET = "fake-password-for-tests-0001"

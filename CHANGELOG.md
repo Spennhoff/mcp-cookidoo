@@ -8,6 +8,15 @@
   type (Cookidoo or custom recipe). `since` (date or ISO timestamp) and `limit` narrow it down.
   Read only: one GET to the endpoint Cookidoo lists as `organize:api-cooking-history`
 
+### Fixed
+- `upload_custom_recipe`: when Cookidoo refuses to fill the recipe it just created (400), the
+  same recipe is filled again after 2, 5 and 10 seconds instead of being left empty. Other
+  errors (401, 429, ...) are not retried, and no second recipe is created
+
+### Changed
+- When Cookidoo refuses a change to a custom recipe, the error names the fields that were sent
+  and the start of Cookidoo's answer, without e-mail addresses, tokens or cookies
+
 ## [2.3.1] - 2026-12-05
 
 ### Fixed

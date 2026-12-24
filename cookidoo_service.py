@@ -14,6 +14,7 @@ on disk, write them with mode 0600 under the user's config directory, never in t
 
 import asyncio
 import json
+import logging
 import os
 import re
 import time
@@ -22,7 +23,7 @@ from datetime import UTC, date, datetime
 from typing import Any, cast
 from urllib.parse import parse_qs, urlparse
 
-from aiohttp import ClientSession, ClientTimeout
+from aiohttp import ClientResponseError, ClientSession, ClientTimeout
 from cookidoo_api import (
     Cookidoo,
     CookidooAdditionalItem,
@@ -64,7 +65,15 @@ from devices import (
 )
 from guided import to_instruction
 from schemas import CustomRecipe
-from security import failure_host_trace, redact, register_secret
+from security import (
+    AnswerKeepingResponse,
+    answer_excerpt,
+    failure_host_trace,
+    redact,
+    register_secret,
+)
+
+_log = logging.getLogger("cookidoo_mcp")
 
 
 @dataclass(frozen=True)
@@ -83,6 +92,8 @@ FALLBACK_TTL = 300  # seconds the built-in catalog is used after the editor coul
 RETIRE_DELAY = 60  # seconds a replaced session stays open for calls still using it
 MAX_RAW_JSON = 20 * 1024 * 1024  # bytes: a response for the backup larger than this is refused
 MAX_COLLECTION_PAGES = 100
+# Seconds to wait before filling a new, still empty recipe again after a 400
+FILL_RETRY_DELAYS = (2, 5, 10)
 LOGIN_BACKOFF = 60  # seconds a refused automatic login is not retried (no account lockout)
 
 # Local fix (2026-12-19): Cookidoo answers 400 to a custom-recipe PATCH that carries several
@@ -108,7 +119,21 @@ async def _patch_custom_recipe_in_groups(
         if group[0] == "image" and part.get("image") is None:
             continue  # no image yet: nothing to keep
         if part:
-            await _ORIGINAL_PATCH(self, recipe_id, cast(Any, part), operation)
+            try:
+                await _ORIGINAL_PATCH(self, recipe_id, cast(Any, part), operation)
+            except CookidooRequestException as e:
+                detail = f"fields: {', '.join(part)}"
+                if answer := answer_excerpt(_http_error(e)):
+                    detail += f"; Cookidoo answered: {answer}"
+                raise CookidooRequestException(f"{e} [{detail}]") from e
+
+
+def _http_error(error: BaseException) -> ClientResponseError | None:
+    """The HTTP error answer that caused a failed library call, if there was one."""
+    current: BaseException | None = error
+    while current is not None and not isinstance(current, ClientResponseError):
+        current = current.__cause__
+    return current
 
 
 _ORIGINAL_PATCH = Cookidoo._patch_custom_recipe
@@ -272,9 +297,12 @@ def new_session() -> ClientSession:
     trust_env=True: use HTTPS_PROXY / HTTP_PROXY / NO_PROXY from the environment, for hosts
     that reach the internet only through an egress proxy. HTTPS still goes end to end
     through a CONNECT tunnel, with the default TLS verification: keep it that way.
-    The trace remembers which host a failed request went to (see security.network_cause).
+    The trace remembers which host a failed request went to (see security.network_cause),
+    the response class what Cookidoo answered (see security.answer_excerpt).
     """
-    return ClientSession(trust_env=True, trace_configs=[failure_host_trace()])
+    return ClientSession(
+        trust_env=True, trace_configs=[failure_host_trace()], response_class=AnswerKeepingResponse
+    )
 
 
 LOGIN_ERRORS = {
@@ -545,6 +573,10 @@ class CookidooService:
         the empty recipe, and Cookidoo refused that, leaving an empty recipe behind. Now the
         empty recipe is filled the same way as update_custom_recipe (which keeps the device
         and unit Cookidoo set), and the device is set last, on its own, only if it differs.
+
+        Local fix (2026-12-24): right after creating it, Cookidoo also answers 400 to that
+        update, but accepts the same one seconds later. So the same empty recipe is filled
+        again after FILL_RETRY_DELAYS, only on a 400.
         """
         api = await self.client()
         await api._ensure_endpoints()
@@ -562,7 +594,7 @@ class CookidooService:
         if not isinstance(recipe_id, str) or not recipe_id:
             raise CookidooRequestException("Cookidoo returned no ID for the new recipe")
         try:
-            filled = await self.update_custom_recipe(recipe_id, recipe)
+            filled = await self._fill_new_recipe(recipe_id, recipe)
         except Exception as e:
             raise RecipeStubError(recipe_id, e) from e
         if device in [str(tool) for tool in filled.tools]:
@@ -579,6 +611,24 @@ class CookidooService:
             )
         filled.tools = [device]
         return filled, None
+
+    async def _fill_new_recipe(self, recipe_id: str, recipe: CustomRecipe) -> CookidooCustomRecipe:
+        """update_custom_recipe for a recipe just created: tried again when Cookidoo says 400."""
+        for delay in FILL_RETRY_DELAYS:
+            try:
+                return await self.update_custom_recipe(recipe_id, recipe)
+            except CookidooRequestException as e:
+                http_error = _http_error(e)
+                if http_error is None or http_error.status != 400:
+                    raise
+                _log.warning(
+                    "Filling the new recipe %s failed with 400, next try in %s s: %s",
+                    recipe_id,
+                    delay,
+                    e,
+                )
+            await asyncio.sleep(delay)
+        return await self.update_custom_recipe(recipe_id, recipe)
 
     async def update_custom_recipe(
         self, recipe_id: str, recipe: CustomRecipe

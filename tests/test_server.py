@@ -4,11 +4,19 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
 import pytest
-from cookidoo_api import Cookidoo, CookidooLocalizationConfig, CookidooRequestException
+from aiohttp import web
+from aiohttp.test_utils import TestServer
+from cookidoo_api import (
+    Cookidoo,
+    CookidooConfig,
+    CookidooLocalizationConfig,
+    CookidooRequestException,
+)
 from fastmcp import Client
 from fastmcp.exceptions import ToolError
 from yarl import URL
 
+import cookidoo_service
 import server
 from cookidoo_service import (
     CookidooService,
@@ -388,6 +396,144 @@ async def test_a_failed_fill_names_the_empty_recipe(monkeypatch):
     assert caught.value.recipe_id == "01NEW"
     assert "update_custom_recipe (recipe_id=01NEW)" in str(caught.value)
     assert isinstance(caught.value.__cause__, CookidooRequestException)
+
+
+STUB = {
+    "recipeId": "01NEW",
+    "recipeContent": {
+        "name": "Soupe",
+        "tools": ["TM7"],
+        "yield": {"value": 4, "unitText": "portion"},
+    },
+}
+
+
+@pytest.fixture
+async def cookidoo_site(offline, monkeypatch):
+    """
+    A local web server in Cookidoo's place, called through the real library and session.
+    Each entry of `refusals` answers one PATCH with (status, body); later ones succeed.
+    """
+    requests, refusals, sleeps = [], [], []
+
+    async def handle(request):
+        body = await request.json() if request.can_read_body else None
+        requests.append((request.method, request.path, body))
+        if request.method == "PATCH":
+            if refusals and (refusal := refusals.pop(0)):
+                headers = {"Set-Cookie": "auth=cookie-secret"}
+                return web.Response(status=refusal[0], text=refusal[1], headers=headers)
+            return web.Response(status=204)
+        return web.json_response(STUB)
+
+    async def sleep(seconds):
+        sleeps.append(seconds)
+
+    app = web.Application()
+    app.router.add_route("*", "/{path:.*}", handle)
+    async with TestServer(app) as site, cookidoo_service.new_session() as session:
+        api = Cookidoo(
+            session,
+            CookidooConfig(
+                localization=CookidooLocalizationConfig(
+                    country_code="fr", language="fr-FR", url="https://cookidoo.fr/foundation/fr-FR"
+                )
+            ),
+        )
+        monkeypatch.setattr(Cookidoo, "api_endpoint", site.make_url("/"))
+        monkeypatch.setattr(api, "_ensure_endpoints", AsyncMock())
+        monkeypatch.setattr(api, "_ensure_token", AsyncMock())
+        paths = {
+            "customer-recipes:recipe-create": "created",
+            "customer-recipes:recipe-details": "created/{id}",
+        }
+        monkeypatch.setattr(api, "_path", paths.__getitem__)
+        svc = service_with(monkeypatch, api)
+        monkeypatch.setattr(cookidoo_service, "asyncio", SimpleNamespace(sleep=sleep))
+        yield SimpleNamespace(svc=svc, requests=requests, refusals=refusals, sleeps=sleeps)
+
+
+def sent(site, method):
+    return [(path, body) for m, path, body in site.requests if m == method]
+
+
+async def test_create_fills_the_same_recipe_again_after_a_400(cookidoo_site, caplog):
+    cookidoo_site.refusals += [None, (400, '{"message": "not ready"}')]  # name passes, tools not
+    created, note = await cookidoo_site.svc.create_custom_recipe(SOUPE, "TM7")
+    assert created.id == "01NEW" and note is None
+    assert cookidoo_site.sleeps == [2]
+    assert sent(cookidoo_site, "POST") == [("/created", {"recipeName": "Soupe"})]
+    patches = sent(cookidoo_site, "PATCH")
+    assert {path for path, _ in patches} == {"/created/01NEW"}
+    groups = [tuple(body) for _, body in patches]
+    assert groups == [
+        ("name",),
+        ("tools",),
+        ("name",),
+        ("tools",),
+        ("yield", "prepTime", "cookTime", "totalTime"),
+        ("ingredients",),
+        ("instructions",),
+        ("hints",),
+    ]  # never workStatus or recipeMetadata: Cookidoo counts them as sharing
+    assert "01NEW" in caplog.text and "fields: tools" in caplog.text
+
+
+async def test_create_gives_up_after_the_last_400(cookidoo_site):
+    cookidoo_site.refusals += [(400, "")] * 10
+    with pytest.raises(RecipeStubError) as caught:
+        await cookidoo_site.svc.create_custom_recipe(SOUPE, "TM7")
+    assert cookidoo_site.sleeps == [2, 5, 10]
+    assert len(sent(cookidoo_site, "PATCH")) == 4 and len(sent(cookidoo_site, "POST")) == 1
+    message = str(caught.value)
+    assert "recipe_id=01NEW" in message and "[fields: name]" in message
+
+
+@pytest.mark.parametrize("status", [401, 403, 429, 500])
+async def test_create_does_not_retry_other_errors(cookidoo_site, status):
+    cookidoo_site.refusals += [(status, "{}")] * 10
+    with pytest.raises(RecipeStubError, match="01NEW"):
+        await cookidoo_site.svc.create_custom_recipe(SOUPE, "TM7")
+    assert cookidoo_site.sleeps == [] and len(sent(cookidoo_site, "PATCH")) == 1
+
+
+async def test_a_429_ends_the_retries(cookidoo_site):
+    cookidoo_site.refusals += [(400, ""), (429, ""), (400, "")]
+    with pytest.raises(RecipeStubError):
+        await cookidoo_site.svc.create_custom_recipe(SOUPE, "TM7")
+    assert cookidoo_site.sleeps == [2] and len(sent(cookidoo_site, "PATCH")) == 2
+
+
+async def test_update_does_not_retry_and_shows_cookidoos_answer(cookidoo_site, monkeypatch):
+    answer = {
+        "message": "tools\nnot allowed",
+        "user": "marie@example.com",
+        "access_token": "short-token",
+        "trace": "a1B2" * 12,
+        "more": "x y " * 100,
+    }
+    cookidoo_site.refusals += [None, (400, json.dumps(answer))]
+    monkeypatch.setattr(server, "_cookidoo_service", cookidoo_site.svc)
+    with pytest.raises(ToolError) as caught:
+        await call(
+            "update_custom_recipe",
+            recipe_id="01OLD",
+            recipe_json=json.dumps(RECIPE),
+            device="TM7",
+        )
+    assert cookidoo_site.sleeps == [] and len(sent(cookidoo_site, "PATCH")) == 2
+    message = str(caught.value)
+    assert "[fields: tools; Cookidoo answered: " in message and "not allowed" in message
+    assert "ClientResponseError 400" in message and "…]" in message and len(message) < 450
+    for secret in ("marie", "example.com", "short-token", "a1B2", "cookie-secret"):
+        assert secret not in message
+
+
+async def test_a_web_page_is_not_shown_as_the_answer(cookidoo_site):
+    cookidoo_site.refusals += [(400, "<html>blocked</html>")]
+    with pytest.raises(CookidooRequestException) as caught:
+        await cookidoo_site.svc.update_custom_recipe("01OLD", SOUPE)
+    assert str(caught.value).endswith("[fields: name]")
 
 
 async def test_upload_reports_the_empty_recipe_and_the_device_note(service):

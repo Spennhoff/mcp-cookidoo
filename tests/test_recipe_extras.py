@@ -324,9 +324,10 @@ async def test_cookidoo_session_keeps_tls_verification(monkeypatch):
     )
     svc = CookidooService(CookidooSettings(email="a@b.c", password="x"))
     await svc.login()
-    # No connector, no ssl argument: only the proxy from the environment and the error trace
+    # No connector, no ssl argument: only the proxy from the environment, the error trace
+    # and the response class that keeps an error's answer
     [(args, kwargs)] = created
-    assert args == () and kwargs.keys() == {"trust_env", "trace_configs"}
+    assert args == () and kwargs.keys() == {"trust_env", "trace_configs", "response_class"}
     assert kwargs["trust_env"] is True
 
 

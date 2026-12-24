@@ -5,7 +5,6 @@ records what it is asked for and refuses everything.
 """
 
 import asyncio
-import socket
 
 import aiohttp
 import pytest
@@ -20,7 +19,6 @@ from security import network_cause, tool_error
 
 EMAIL = "proxy-test@example.com"
 PASSWORD = "fake-password-for-proxy-0001"
-PROXY_VARS = ("HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy", "NO_PROXY", "no_proxy")
 CIAM = "ciam.prod.cookidoo.vorwerk-digital.com"
 
 
@@ -64,22 +62,6 @@ def proxy() -> Recorder:
 
 def web() -> Recorder:
     return Recorder(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok")
-
-
-@pytest.fixture
-def offline(monkeypatch):
-    """Real aiohttp sessions, but name lookups fail: a request that skips the proxy can't leave."""
-    for name in PROXY_VARS:
-        monkeypatch.delenv(name, raising=False)
-    monkeypatch.setattr(cookidoo_service, "ClientSession", aiohttp.ClientSession)
-    real = socket.getaddrinfo
-
-    def local_only(host, *args, **kwargs):
-        if host not in ("127.0.0.1", "localhost", "::1"):
-            raise socket.gaierror(socket.EAI_NONAME, f"offline test: no lookup of {host}")
-        return real(host, *args, **kwargs)
-
-    monkeypatch.setattr(socket, "getaddrinfo", local_only)
 
 
 def test_session_reads_the_proxy_from_the_environment(monkeypatch):
