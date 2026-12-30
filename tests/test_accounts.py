@@ -4,7 +4,6 @@ cookidoo-api talks to a local Cookidoo stand-in (tests/fake_cookidoo.py).
 """
 
 import asyncio
-import base64
 import json
 import logging
 import os
@@ -15,7 +14,6 @@ from contextlib import asynccontextmanager
 import httpx
 import pytest
 from aiohttp import web
-from cookidoo_api import CookidooLocalizationConfig
 from cryptography.exceptions import InvalidTag
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 from fastmcp import Client
@@ -28,47 +26,11 @@ import security
 import server
 from account_store import DAY, MAX_IDLE
 from accounts import Accounts, CookidooUnavailable, LoginRefused, SignInRequired
-from tests.conftest import run
-from tests.fake_cookidoo import Account, CookidooServer
+from tests.conftest import FIRST, SECOND, forms, run
+from tests.fake_cookidoo import CookidooServer
 
-FIRST = ("first.person@example.com", "first-password-0001")
-SECOND = ("second.person@example.com", "second-password-0002")
 CLIENT = "client-0001"
 TOKENS = {"access_token": "at-unknown-0001", "refresh_token": "rt-unknown-0001"}
-
-
-@pytest.fixture
-async def cookidoo(offline, monkeypatch):
-    fake = CookidooServer(
-        Account(*FIRST, item="Apples of the first", modes=("dough", "turbo")),
-        Account(*SECOND, item="Pears of the second", modes=("blend", "warm_up")),
-    )
-    await fake.start()
-    monkeypatch.setattr("cookidoo_api.cookidoo.CIAM_BASE_URL", fake.url)
-    monkeypatch.setattr("cookidoo_api.cookidoo.CIAM_LOGIN_SRV_URL", f"{fake.url}/login-srv/login")
-    monkeypatch.setattr(
-        "cookidoo_api.cookidoo.OIDC_DISCOVERY_URL", f"{fake.url}/.well-known/openid-configuration"
-    )
-
-    async def site(country, language):
-        assert (country, language) == ("de", "de-DE")
-        return [CookidooLocalizationConfig("de", "de-DE", f"{fake.url}/foundation/de-DE")]
-
-    monkeypatch.setattr(cookidoo_service, "get_localization_options", site)
-    yield fake
-    if fake.gate:
-        fake.gate.set()
-    await fake.server.close()
-
-
-@pytest.fixture
-def mode(monkeypatch):
-    """The server in the mode for several accounts; no account of its own to fall back to."""
-    monkeypatch.setattr(server, "_accounts_mode", False)
-    monkeypatch.setattr(server, "_cookidoo_service", None)
-    monkeypatch.setenv("COOKIDOO_EMAIL", "owner@example.com")
-    monkeypatch.setenv("COOKIDOO_PASSWORD", "owner-password-0001")
-    server.use_accounts()
 
 
 @pytest.fixture
@@ -592,33 +554,6 @@ async def test_an_unreadable_folder_is_an_outage_not_a_sign_out(accounts, cookid
 
 
 # --- What can be found on the server ---------------------------------------------------------
-
-
-@pytest.fixture
-def every_log():
-    """Every record of every logger, at DEBUG, with all its fields."""
-    records: list[str] = []
-
-    class Collect(logging.Handler):
-        def emit(self, record):
-            records.append(f"{record.__dict__} {self.format(record)}")
-
-    handler = Collect()
-    loggers = [logging.getLogger(), *map(logging.getLogger, ("fastmcp", "mcp", "cookidoo_api"))]
-    before = [(logger, logger.level) for logger in loggers]
-    for logger in loggers:
-        logger.setLevel(logging.DEBUG)
-        logger.addHandler(handler)
-    yield records
-    for logger, level in before:
-        logger.setLevel(level)
-        logger.removeHandler(handler)
-
-
-def forms(value: str) -> list[str]:
-    """A secret as it might be written: plain, base64, hex."""
-    raw = value.encode()
-    return [value, base64.b64encode(raw).decode().rstrip("="), raw.hex()]
 
 
 async def test_no_secret_in_the_data_folder_or_the_logs(tmp_path, accounts, cookidoo, every_log):

@@ -7,10 +7,13 @@ are rotated and work once, like Cookidoo's.
 import asyncio
 import json
 import secrets
+from collections.abc import Callable
 from pathlib import Path
+from typing import Any
 
 from aiohttp import web
 from aiohttp.test_utils import TestServer
+from cookidoo_api import CookidooLocalizationConfig
 from cookidoo_api.well_known import ENDPOINT_RELS
 
 EDITOR = Path(__file__).parent / "fixtures" / "editor"
@@ -61,6 +64,19 @@ class CookidooServer:
     async def start(self) -> None:
         await self.server.start_server()
         self.url = str(self.server.make_url("")).rstrip("/")
+
+    def redirect_library(self, setattr: Callable[[str, Any], None]) -> None:
+        """Make cookidoo-api and the server talk to this stand-in."""
+
+        async def site(country: str, language: str) -> list[CookidooLocalizationConfig]:
+            assert (country, language) == ("de", "de-DE")
+            return [CookidooLocalizationConfig("de", "de-DE", f"{self.url}/foundation/de-DE")]
+
+        library = "cookidoo_api.cookidoo"
+        setattr(f"{library}.CIAM_BASE_URL", self.url)
+        setattr(f"{library}.CIAM_LOGIN_SRV_URL", f"{self.url}/login-srv/login")
+        setattr(f"{library}.OIDC_DISCOVERY_URL", f"{self.url}/.well-known/openid-configuration")
+        setattr("cookidoo_service.get_localization_options", site)
 
     def count(self, path: str) -> int:
         return self.requests.count(path)
