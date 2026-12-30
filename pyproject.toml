@@ -11,6 +11,7 @@ dependencies = [
     "python-dotenv>=1.0",
     "pydantic>=2.14.3",
     "pillow>=13,<14",
+    "cryptography>=50.0,<51",
 ]
 
 [dependency-groups]

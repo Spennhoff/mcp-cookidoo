@@ -234,10 +234,13 @@ def test_the_entry_does_not_grow(store, clock):
     for _ in range(50):
         store.rotate(token)
     assert len(store.find(token, "refresh").file.generations) <= account_store.MAX_GENERATIONS
-    for _ in range(3):
-        clock.now += GRACE + 1
-        token = store.rotate(token).refresh_token if store.find(token, "refresh") else token
-    assert len(files(store)) == 1
+    # The repeated token keeps working within its minute, and so do the latest answers
+    latest = store.rotate(token)
+    clock.now += GRACE + 1
+    latest = store.rotate(latest.refresh_token)
+    clock.now += GRACE + 1
+    latest = store.rotate(latest.refresh_token)
+    assert len(store.find(latest.refresh_token, "refresh").file.generations) == 2
 
 
 def test_access_tokens_expire(store, clock):

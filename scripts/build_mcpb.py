@@ -29,6 +29,8 @@ FILES = [
     "NOTICE",
     "README.md",
     "server.py",
+    "accounts.py",
+    "account_store.py",
     "cookidoo_service.py",
     "guided.py",
     "schemas.py",

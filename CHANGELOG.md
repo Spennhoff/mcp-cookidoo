@@ -7,11 +7,19 @@
   (Cookidoo's cooking history, as in the app), newest first, with time, title, recipe ID and
   type (Cookidoo or custom recipe). `since` (date or ISO timestamp) and `limit` narrow it down.
   Read only: one GET to the endpoint Cookidoo lists as `organize:api-cooking-history`
+- Groundwork for a server that several people use, each with their own Cookidoo account:
+  encrypted sign-ins, separate accounts and caches per call, renewal of Cookidoo tokens (see
+  docs/architecture.md, "Several accounts"). Nothing turns it on yet; stdio and HTTP with a
+  bearer token work as before. `cryptography` is now a direct dependency
 
 ### Fixed
 - `upload_custom_recipe`: when Cookidoo refuses to fill the recipe it just created (400), the
   same recipe is filled again after 2, 5 and 10 seconds instead of being left empty. Other
   errors (401, 429, ...) are not retried, and no second recipe is created
+- **Secrets in logs**: tracebacks printed by FastMCP's log handler were not redacted. They are now
+  masked like every other log line
+- `add_to_meal_plan` and `add_recipes_to_shopping_list` with `servings`: an error while looking
+  up the serving sizes is redacted like the other tool errors
 
 ### Changed
 - When Cookidoo refuses a change to a custom recipe, the error names the fields that were sent

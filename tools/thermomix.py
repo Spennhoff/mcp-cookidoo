@@ -57,10 +57,7 @@ async def get_thermomix_modes(device: Device | None = None) -> str:
     """
     import server  # late import: server registers this module
 
-    try:
-        service = server._get_service()
-    except Exception:
-        service = None
+    service = server._optional_service()
     if service is None:
         resolved: Device = device or DEFAULT_DEVICE
         source = "given" if device else "default (Cookidoo not configured)"

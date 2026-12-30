@@ -10,6 +10,7 @@ import ipaddress
 import json
 import logging
 import re
+from collections import Counter
 from collections.abc import Iterable
 from typing import Any
 from urllib.parse import quote, quote_plus, urlsplit
@@ -24,6 +25,9 @@ ID_PATTERN = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
 
 # Secret values known at runtime (password, HTTP token). Masked wherever they appear.
 _secrets: set[str] = set()
+
+# Secrets of calls under way, with the number of masked() blocks that need each of them
+_scoped: Counter[str] = Counter()
 
 # Secrets that can be recognised by their shape, whatever their value.
 _PATTERNS = [
@@ -44,23 +48,61 @@ _PATTERNS = [
 
 def register_secret(value: str | None) -> None:
     """Remember a secret value so that redact() masks it."""
-    if value and len(value) >= 4:
-        # Also as it appears in a form or URL, and inside a JSON string
-        _secrets.update(
-            {
-                value,
-                quote(value, safe=""),
-                quote_plus(value),
-                json.dumps(value)[1:-1],
-                json.dumps(value, ensure_ascii=False)[1:-1],
-            }
-        )
+    _secrets.update(_forms(value))
+
+
+def _forms(value: str | None) -> set[str]:
+    """A secret as it appears as such, in a form or URL, and inside a JSON string."""
+    if not value or len(value) < 4:
+        return set()
+    return {
+        value,
+        quote(value, safe=""),
+        quote_plus(value),
+        json.dumps(value)[1:-1],
+        json.dumps(value, ensure_ascii=False)[1:-1],
+    }
+
+
+class masked:
+    """
+    Mask values while a block runs, then forget them:
+
+        with masked(token) as secrets:
+            secrets.add(another_token)
+
+    For the secrets of single calls, where register_secret() would keep every token of every
+    person in memory for good. They are masked in the whole process, not only in the block's
+    own task: a log line about a call can come from elsewhere.
+    """
+
+    def __init__(self, *values: str | None):
+        self._forms: set[str] = set()
+        self._values = values
+
+    def __enter__(self) -> "masked":
+        self.add(*self._values)
+        self._values = ()
+        return self
+
+    def add(self, *values: str | None) -> None:
+        for value in values:
+            new = _forms(value) - self._forms
+            self._forms |= new
+            _scoped.update(new)
+
+    def __exit__(self, *exc: object) -> None:
+        for form in self._forms:
+            _scoped[form] -= 1
+            if _scoped[form] <= 0:
+                del _scoped[form]
+        self._forms = set()
 
 
 def redact(text: object) -> str:
     """Mask passwords, tokens, Authorization headers and cookie values in a text."""
     result = str(text)
-    for secret in sorted(_secrets, key=len, reverse=True):
+    for secret in sorted(_secrets | _scoped.keys(), key=len, reverse=True):
         result = result.replace(secret, MASK)
     for pattern in _PATTERNS:
         result = pattern.sub(lambda m: m.group(1) + MASK, result)
@@ -204,6 +246,11 @@ def _redact_record(record: logging.LogRecord) -> None:
         record.exc_text = logging.Formatter().formatException(record.exc_info)
     if record.exc_text:
         record.exc_text = redact(record.exc_text)
+        # Formatters print exc_text; handlers that render the exception themselves (rich, as
+        # used by FastMCP) would show it unmasked
+        record.exc_info = None
+    if record.stack_info:
+        record.stack_info = redact(record.stack_info)
     record._redacted = True  # type: ignore[attr-defined]
 
 

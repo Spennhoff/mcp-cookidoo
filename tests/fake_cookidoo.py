@@ -56,10 +56,11 @@ class CookidooServer:
         app.router.add_get("/created-recipes/de-DE", self._recipes)
         app.router.add_get("/created-recipes/de-DE/{id}/edit/{page}", self._editor)
         self.server = TestServer(app)
+        self.url = ""
 
-    @property
-    def url(self) -> str:
-        return str(self.server.make_url("")).rstrip("/")
+    async def start(self) -> None:
+        await self.server.start_server()
+        self.url = str(self.server.make_url("")).rstrip("/")
 
     def count(self, path: str) -> int:
         return self.requests.count(path)

@@ -25,6 +25,7 @@ from pydantic import Field, ValidationError
 from starlette.middleware import Middleware
 
 import tools
+from accounts import SignInRequired, current_service
 from cookidoo_service import CookidooService, load_cookidoo_settings
 from devices import BUILTIN_CATALOG, DEFAULT_DEVICE, Device, check_steps
 from guided import editable_recipe, to_instruction
@@ -51,6 +52,9 @@ PROMPT_FILES = {"fr": "prompt_FR.md", "de": "prompt_DE.md"}
 # Module-level authenticated session, created lazily on first use
 _cookidoo_service: CookidooService | None = None
 
+# Set by use_accounts(): each call belongs to a signed-in person, there is no other account
+_accounts_mode = False
+
 
 @asynccontextmanager
 async def lifespan(server: FastMCP) -> AsyncIterator[None]:
@@ -76,14 +80,39 @@ mcp = FastMCP(
 )
 
 
+def use_accounts() -> None:
+    """
+    Serve several people, each call with the account opened by accounts.Accounts.open(). From
+    here on, a call without a person fails; the account from the environment is never used.
+    """
+    global _accounts_mode
+    _accounts_mode = True
+
+
 def _get_service() -> CookidooService:
+    """The service for this call: of the signed-in person, or the one from the environment."""
     global _cookidoo_service
+    if _accounts_mode:
+        service = current_service()
+        if service is None:
+            raise ToolError(str(SignInRequired()))
+        return service
     if _cookidoo_service is None:
         try:
             _cookidoo_service = CookidooService(load_cookidoo_settings())
         except ValueError as e:
             raise ToolError(redact(f"Configuration error: {e}")) from e
     return _cookidoo_service
+
+
+def _optional_service() -> CookidooService | None:
+    """_get_service for checks that also work without an account, or None if none is set up."""
+    try:
+        return _get_service()
+    except Exception:
+        if _accounts_mode:
+            raise
+        return None
 
 
 def _steps(value: list[str | Step] | str) -> list[str | Step]:
@@ -127,10 +156,7 @@ async def _check_device(
     Check the recipe's settings against the device's limits. Raises ToolError listing every
     problem; returns the device and notes (device source, mode list source, warnings).
     """
-    try:
-        service = _get_service()
-    except ToolError:
-        service = None  # not configured: offline check with the built-in rules
+    service = _optional_service()  # None: offline check with the built-in rules
     if service is None:
         resolved: Device = device or DEFAULT_DEVICE
         source = "given" if device else "default (Cookidoo not configured)"
@@ -180,7 +206,8 @@ async def connect_to_cookidoo() -> str:
         await service.login()
     except Exception as e:
         raise tool_error("Connection failed", e) from e
-    return f"Connected to {service.localization_url} as {service.settings.email}"
+    account = f" as {service.settings.email}" if service.settings.email else ""
+    return f"Connected to {service.localization_url}{account}"
 
 
 @mcp.tool(annotations=READ_ONLY)

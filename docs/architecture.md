@@ -12,6 +12,8 @@ short text for the model. Everything that talks to Cookidoo goes through the ser
 | `tools/` | The other tool groups, one module each: `account`, `cooking_history`, `shopping_list`, `meal_plan`, `recipe_collections`, `custom_recipes` (copy, image), `thermomix` (`get_thermomix_modes`) |
 | `tools/common.py` | Annotation presets (`READ_ONLY`, `WRITE`, `DESTRUCTIVE`, …), the `@tool` decorator, `service()`, `require_confirm`, ID and list helpers, `one_line` |
 | `cookidoo_service.py` | `CookidooSettings` (from the environment), `CookidooService`: login and session, one method per Cookidoo operation, device resolution, the mode catalog |
+| `accounts.py` | Several people on one server: `Accounts` (log in, check, open, renew, revoke), the service of one person for one call, renewal of Cookidoo tokens |
+| `account_store.py` | The encrypted sign-ins on disk: keys, token rotation, removal |
 | `schemas.py` | Pydantic models of the recipe JSON: `CustomRecipe`, `Step`, the settings per mode |
 | `guided.py` | Steps ↔ Cookidoo annotations: writes settings into the step text (en/fr/de) and back (`to_instruction`, `from_raw`) |
 | `devices.py` | TM5/TM6/TM7 limits (`MODE_RULES`), `check_steps`, `ModeCatalog`, the editor-page parser |
@@ -43,6 +45,35 @@ short text for the model. Everything that talks to Cookidoo goes through the ser
    kept in memory only and registered for redaction on every login and refresh.
 3. Later calls reuse the client; cookidoo-api refreshes the token. `connect_to_cookidoo`
    forces a new login. The lifespan closes the session when the server stops.
+
+## Several accounts
+
+The core for a server that several people use, each with their own Cookidoo account. No
+transport uses it yet; stdio and HTTP with a bearer token work as described above.
+
+- **One person per call.** `server.use_accounts()` turns the mode on. `Accounts.open(token)`
+  puts a service for that person into a context variable, and `server._get_service()` returns
+  it. Without a person, a call fails: it never falls back to `COOKIDOO_EMAIL`. After the call,
+  tokens, session and cookies are dropped. Only the mode catalog and endpoint paths are kept,
+  per sign-in, for an hour. The transport must be stateless, or the context of the
+  first request would serve later ones.
+- **What is on disk.** One file per sign-in with the Cookidoo tokens, e-mail address and client
+  ID, encrypted with a random data key. The data key is stored only wrapped under the access
+  token and the refresh token of the person's MCP client, which are not stored themselves.
+  Readable are hashes, times and random IDs. The data folder and the environment together do
+  not open an entry. The password is used for one login and not stored.
+- **Tokens for the MCP client.** Access tokens last an hour; renewing replaces both tokens. The
+  replaced ones work for another 60 seconds, in case the answer got lost.
+- **Allowed addresses** are checked on every call and every renewal, not only at sign-in.
+- **Renewing the Cookidoo token.** Cookidoo replaces the refresh token each time, so there is
+  one renewal at a time per sign-in; it is stored before it is used and finishes even if the
+  client hangs up. Hence only one process may use a data folder.
+- **Refused or not available.** Only a 400 or 401 that names the token as invalid ends the
+  sign-in. Timeouts, network errors, 5xx, 429 and bot protection leave it in place, and the
+  tool says that Cookidoo is not available. cookidoo-api does not tell these apart. A refused
+  renewal logs the days since the last successful one, and nothing about whose it was.
+- **Removal.** How long a Cookidoo sign-in lasts without use is not known. An entry whose
+  Cookidoo token was not renewed for **180 days** is removed (checked at start and daily).
 
 ## Recipe steps and devices
 

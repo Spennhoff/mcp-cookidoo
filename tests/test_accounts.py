@@ -14,6 +14,7 @@ from contextlib import asynccontextmanager
 
 import httpx
 import pytest
+from aiohttp import web
 from cookidoo_api import CookidooLocalizationConfig
 from cryptography.exceptions import InvalidTag
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
@@ -33,6 +34,7 @@ from tests.fake_cookidoo import Account, CookidooServer
 FIRST = ("first.person@example.com", "first-password-0001")
 SECOND = ("second.person@example.com", "second-password-0002")
 CLIENT = "client-0001"
+TOKENS = {"access_token": "at-unknown-0001", "refresh_token": "rt-unknown-0001"}
 
 
 @pytest.fixture
@@ -41,7 +43,7 @@ async def cookidoo(offline, monkeypatch):
         Account(*FIRST, item="Apples of the first", modes=("dough", "turbo")),
         Account(*SECOND, item="Pears of the second", modes=("blend", "warm_up")),
     )
-    await fake.server.start_server()
+    await fake.start()
     monkeypatch.setattr("cookidoo_api.cookidoo.CIAM_BASE_URL", fake.url)
     monkeypatch.setattr("cookidoo_api.cookidoo.CIAM_LOGIN_SRV_URL", f"{fake.url}/login-srv/login")
     monkeypatch.setattr(
@@ -70,7 +72,8 @@ def mode(monkeypatch):
 
 
 @pytest.fixture
-async def accounts(tmp_path, cookidoo, mode):
+async def accounts(tmp_path, cookidoo, mode, monkeypatch):
+    monkeypatch.setattr(accounts_module, "OUTAGE_PAUSE", 0)
     result = Accounts(tmp_path / "data", [FIRST[0], SECOND[0]])
     yield result
     await result.close()
@@ -270,7 +273,7 @@ async def test_a_login_cookidoo_cannot_take_is_not_a_wrong_password(accounts, co
 
 async def test_login_while_cookidoo_is_down(accounts, cookidoo):
     await cookidoo.server.close()
-    with pytest.raises(CookidooUnavailable):
+    with pytest.raises(CookidooUnavailable, match="connection failed"):
         await accounts.log_in(*FIRST)
 
 
@@ -418,6 +421,34 @@ async def test_a_token_refused_early_is_renewed_within_the_call(accounts, cookid
     assert cookidoo.renewals == 1
 
 
+async def test_parallel_requests_refused_early_renew_once(accounts, cookidoo):
+    grant = await sign_in(accounts, FIRST)
+    cookidoo.access.clear()
+    async with accounts.open(grant.access_token) as service:
+        await asyncio.gather(*(service.get_shopping_list() for _ in range(4)))
+    assert cookidoo.renewals == 1
+
+
+async def test_an_endpoint_that_always_refuses_is_asked_twice(accounts, cookidoo, monkeypatch):
+    grant = await sign_in(accounts, FIRST)
+    monkeypatch.setattr(cookidoo, "_issue", lambda account: web.json_response(TOKENS))
+    cookidoo.access.clear()
+    with pytest.raises(ToolError, match="Failed to get"):
+        await call(accounts, grant.access_token, "get_shopping_list")
+    assert cookidoo.renewals == 1 and cookidoo.count("/shopping/de-DE") == 2
+    await accounts.authorize(grant.access_token)  # still signed in
+
+
+async def test_a_renewal_answer_without_details_is_accepted(accounts, cookidoo, monkeypatch):
+    expire(cookidoo)
+    grant = await sign_in(accounts, FIRST)
+    cookidoo.token_answer = (200, '{"access_token": "at-lenient-0001", "expires_in": "soon"}')
+    cookidoo.access["at-lenient-0001"] = cookidoo.accounts[FIRST[0]]
+    for _ in range(2):
+        assert "Apples" in await call(accounts, grant.access_token, "get_shopping_list")
+    assert cookidoo.renewals == 1
+
+
 async def test_a_sign_in_revoked_at_cookidoo_ends_within_the_call(accounts, cookidoo):
     grant = await sign_in(accounts, FIRST)
     cookidoo.access.clear()
@@ -505,6 +536,17 @@ async def test_a_timeout_keeps_the_sign_in(accounts, cookidoo, monkeypatch):
         await call(accounts, grant.access_token, "get_shopping_list")
     cookidoo.gate, cookidoo.token_answer, cookidoo.expires_in = None, None, 43200
     assert "Apples" in await call(accounts, grant.access_token, "get_shopping_list")
+
+
+async def test_one_request_waits_for_an_outage_only_once(accounts, cookidoo, monkeypatch):
+    monkeypatch.setattr(accounts_module, "OUTAGE_PAUSE", 5)
+    expire(cookidoo)
+    grant = await sign_in(accounts, FIRST)
+    cookidoo.token_answer = (503, "")
+    await accounts.authorize(grant.access_token)
+    with pytest.raises(ToolError, match="Cookidoo is not available.*status 503"):
+        await call(accounts, grant.access_token, "get_shopping_list")
+    assert cookidoo.renewals == 1
 
 
 async def test_an_unreachable_cookidoo_keeps_the_sign_in(tmp_path, accounts, cookidoo):
