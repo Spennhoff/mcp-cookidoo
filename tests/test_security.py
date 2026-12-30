@@ -389,3 +389,54 @@ def test_empty_optional_settings_use_the_defaults(monkeypatch):
 
     settings = load_cookidoo_settings()
     assert (settings.country, settings.language, settings.device) == ("fr", "fr-FR", None)
+
+
+# --- Secrets known only for a while --------------------------------------------------------
+
+
+def test_masked_values_are_forgotten_afterwards(secrets):
+    with security.masked("short-lived-0001", None) as scope:
+        scope.add("added-later-0001")
+        with security.masked("short-lived-0001"):  # a second call with the same value
+            pass
+        assert redact("short-lived-0001 added-later-0001") == "*** ***"
+    assert redact("short-lived-0001") == "short-lived-0001"
+    assert not security._scoped and "short-lived-0001" not in security._secrets
+
+
+def test_masked_values_are_forgotten_after_an_error(secrets):
+    with pytest.raises(RuntimeError):
+        with security.masked("short-lived-0001"):
+            raise RuntimeError
+    assert not security._scoped
+
+
+def test_tracebacks_keep_no_raw_exception(secrets, caplog):
+    """Handlers that print record.exc_info themselves (rich, as in FastMCP) see no secret."""
+    install_log_redaction()
+    try:
+        raise RuntimeError(f"failed with {PASSWORD}")
+    except RuntimeError:
+        logging.getLogger("fastmcp.x").error("boom", exc_info=True, stack_info=True)
+        logging.getLogger("aiohttp.x").exception("boom")
+    record = caplog.records[-1]
+    assert record.exc_info is None
+    assert "RuntimeError: failed with ***" in record.exc_text
+    assert "RuntimeError: failed with ***" in caplog.text
+
+
+@pytest.mark.parametrize("tool", ["add_to_meal_plan", "add_recipes_to_shopping_list"])
+async def test_errors_while_looking_up_servings_contain_no_secrets(service, monkeypatch, tool):
+    monkeypatch.setattr(
+        service,
+        "serving_variants",
+        AsyncMock(side_effect=CookidooRequestException(f"password={PASSWORD} {TOKEN}")),
+    )
+    args = {"recipe_ids": ["r1"], "servings": 4}
+    if tool == "add_to_meal_plan":
+        args["day"] = "2026-01-01"
+    async with Client(server.mcp) as client:
+        with pytest.raises(ToolError) as error:
+            await client.call_tool(tool, args)
+    assert PASSWORD not in str(error.value) and TOKEN not in str(error.value)
+    assert "***" in str(error.value)
