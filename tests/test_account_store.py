@@ -219,6 +219,44 @@ def test_two_answers_at_once_are_both_usable(store, clock):
     assert store.rotate(kept.refresh_token) is not None
 
 
+def test_after_a_regular_renewal_one_line_is_left(store, clock):
+    old = store.create(SECRET)
+    first, second, third = (store.rotate(old.refresh_token) for _ in range(3))
+    new = store.rotate(second.refresh_token)
+    # At once, not after a minute: the other answers and the token they came from
+    for grant in (old, first, third):
+        assert store.find(grant.access_token, "access") is None
+        assert store.rotate(grant.refresh_token) is None
+    # The token just used may be repeated, in case this answer gets lost too
+    again = store.rotate(second.refresh_token)
+    assert again is not None and store.find(second.access_token, "access") is not None
+    clock.now += GRACE + 1
+    assert store.rotate(second.refresh_token) is None
+    last = store.rotate(new.refresh_token)
+    assert last is not None and store.rotate(again.refresh_token) is None
+    assert len(store.find(last.refresh_token, "refresh").file.generations) == 2
+
+
+def test_a_token_whose_successor_was_renewed_cannot_be_repeated(store):
+    """Otherwise a copy of it would open a second line next to the current one."""
+    old = store.create(SECRET)
+    new = store.rotate(store.rotate(old.refresh_token).refresh_token)
+    assert store.rotate(old.refresh_token) is None
+    assert store.find(old.access_token, "access") is None
+    assert store.rotate(new.refresh_token) is not None
+
+
+@pytest.mark.parametrize("kept", [0, 1])
+@pytest.mark.parametrize("wait", [0, GRACE - 1, GRACE + 1, 30 * DAY])
+def test_after_parallel_renewals_either_answer_goes_on(store, clock, kept, wait):
+    old = store.create(SECRET)
+    grant = [store.rotate(old.refresh_token) for _ in range(2)][kept]
+    for _ in range(3):
+        clock.now += wait
+        grant = store.rotate(grant.refresh_token)
+        assert grant is not None and store.find(grant.access_token, "access") is not None
+
+
 def test_repeating_the_old_token_does_not_extend_it(store, clock):
     old = store.create(SECRET)
     store.rotate(old.refresh_token)

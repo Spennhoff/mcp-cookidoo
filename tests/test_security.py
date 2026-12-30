@@ -404,6 +404,17 @@ def test_masked_values_are_forgotten_afterwards(secrets):
     assert not security._scoped and "short-lived-0001" not in security._secrets
 
 
+def test_an_answer_is_masked_with_the_values_of_its_own_call(secrets):
+    text = f"{PASSWORD} mine-0001 later-0001 theirs-0001 password=x"
+    with security.masked("theirs-0001"), security.masked("mine-0001") as own:
+        assert redact(text) == "*** *** later-0001 *** password=***"  # no call of a person
+        with own.for_answers():
+            own.add("later-0001")
+            assert redact(text) == f"{PASSWORD} *** *** theirs-0001 password=***"
+            assert security.redact_log(text) == "*** *** *** *** password=***"
+        assert "theirs" not in redact(text)
+
+
 def test_masked_values_are_forgotten_after_an_error(secrets):
     with pytest.raises(RuntimeError):
         with security.masked("short-lived-0001"):

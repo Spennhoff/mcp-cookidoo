@@ -11,6 +11,7 @@ import re
 import time
 from contextlib import asynccontextmanager
 from html import unescape
+from types import SimpleNamespace
 from urllib.parse import parse_qs, urlsplit
 
 import httpx
@@ -149,8 +150,8 @@ def config(tmp_path):
 
 
 @asynccontextmanager
-async def serving(config):
-    app = accounts_mode.create_server(config).http_app(stateless_http=True)
+async def serving(config, server=None):
+    app = (server or accounts_mode.create_server(config)).http_app(stateless_http=True)
     started, stop = asyncio.Event(), asyncio.Event()
 
     async def live():  # in one task: pytest runs the two halves of a fixture in different ones
@@ -288,6 +289,94 @@ async def test_refused_by_cookidoo_is_a_401_and_an_outage_is_not(browser, cookid
     assert answer.status_code == 401 and "resource_metadata" in answer.headers["www-authenticate"]
 
 
+@pytest.mark.parametrize("tool", ["get_shopping_list", "connect_to_cookidoo"])
+async def test_refused_during_a_call_is_a_401_for_that_call(browser, cookidoo, tool):
+    """Cookidoo drops a token that was good for hours, and refuses to renew it."""
+    await browser.sign_in(FIRST)
+    cookidoo.access.clear()
+    cookidoo.refresh.clear()
+    answer = await browser.rpc("tools/call", {"name": tool, "arguments": {}})
+    assert cookidoo.renewals == 1  # noticed during the call, not before it
+    assert answer.status_code == 401
+    link = f'resource_metadata="{URL}/.well-known/oauth-protected-resource/mcp"'
+    assert link in answer.headers["www-authenticate"]
+    assert (await browser.refresh()).json()["error"] == "invalid_grant"
+    await browser.sign_in(FIRST)
+    assert "Apples" in await browser.call("get_shopping_list")
+
+
+async def test_parallel_calls_refused_together_all_get_a_401(app, browser, cookidoo):
+    await browser.sign_in(FIRST)
+    other = Browser(app)
+    await other.sign_in(SECOND)
+    for token in [t for t, a in cookidoo.access.items() if a.email == FIRST[0]]:
+        del cookidoo.access[token]
+    for token in [t for t, a in cookidoo.refresh.items() if a.email == FIRST[0]]:
+        del cookidoo.refresh[token]
+    call = {"name": "get_shopping_list", "arguments": {}}
+    *mine, theirs = await asyncio.gather(
+        *(browser.rpc("tools/call", call) for _ in range(3)), other.call("get_shopping_list")
+    )
+    assert [a.status_code for a in mine] == [401] * 3 and "Pears" in theirs
+
+
+@pytest.mark.parametrize("status", [500, 503, 429])
+async def test_an_outage_during_a_call_is_not_a_401(browser, cookidoo, status):
+    await browser.sign_in(FIRST)
+    cookidoo.access.clear()
+    cookidoo.token_answer = (status, "")
+    assert "not available" in await browser.call("get_shopping_list")
+    cookidoo.token_answer = None
+    assert "Apples" in await browser.call("get_shopping_list")
+
+
+async def test_no_answer_in_time_during_a_call_is_not_a_401(browser, cookidoo, monkeypatch):
+    await browser.sign_in(FIRST)
+    cookidoo.access.clear()
+    monkeypatch.setattr(accounts_module, "RENEW_TIMEOUT", 0.05)
+    cookidoo.gate = asyncio.Event()
+    assert "no answer in time" in await browser.call("get_shopping_list")
+    cookidoo.gate.set()
+    assert (await browser.rpc("tools/list")).status_code == 200
+
+
+async def test_a_call_that_worked_anyway_keeps_its_answer(browser, cookidoo):
+    """A 401 makes Claude repeat a call, so what was done must not be reported as refused."""
+    await browser.sign_in(FIRST)
+    cookidoo.access.clear()
+    cookidoo.refresh.clear()
+    assert "built-in" in await browser.call("get_thermomix_modes", device="TM6")
+    assert cookidoo.renewals == 1
+    assert (await browser.rpc("tools/list")).status_code == 401
+
+
+@pytest.mark.parametrize("hold", [60, 0])
+async def test_a_long_call_starts_its_answer_before_a_proxy_gives_up(monkeypatch, hold):
+    monkeypatch.setattr(oauth, "HOLD", hold)
+    sent, seen = [], []
+
+    class Fake:
+        @asynccontextmanager
+        async def open(self, token):
+            yield SimpleNamespace(refused=False)
+
+    async def app(scope, receive, send):
+        await send({"type": "http.response.start", "status": 200, "headers": []})
+        for body in (b": ping\r\n\r\n", b"data: {}\r\n\r\n"):
+            await send({"type": "http.response.body", "body": body, "more_body": True})
+            seen.append(len(sent))
+        await send({"type": "http.response.body", "body": b"", "more_body": False})
+
+    async def send(message):
+        sent.append(message)
+
+    user = SimpleNamespace(access_token=SimpleNamespace(token="t"))
+    scope = {"type": "http", "path": "/mcp", "method": "POST", "user": user}
+    await oauth.OpenAccount(app, Fake())(scope, None, send)
+    assert seen == ([0, 3] if hold else [2, 3]) and len(sent) == 4
+    assert [m["type"] for m in sent].index("http.response.start") == 0
+
+
 async def test_an_unusable_data_folder_is_not_a_sign_out(browser, monkeypatch):
     await browser.sign_in(FIRST)
 
@@ -421,6 +510,27 @@ async def test_a_code_works_once_and_only_for_its_request(app, browser):
         assert (await browser.exchange(code)).json()["error"] == "invalid_grant"  # used up
 
 
+@pytest.mark.parametrize(
+    "verifier", ["", "preview", "v" * 42, "v" * 129, "v" * 42 + "+", "v" * 42 + " ", "ü" * 43]
+)
+async def test_a_malformed_verifier_is_refused_even_if_it_matches(browser, verifier):
+    fields = await browser.open_page(code_challenge=challenge(verifier))
+    answer = await browser.submit(fields, *FIRST)
+    code = parse_qs(urlsplit(answer.headers["location"]).query)["code"][0]
+    refused = await browser.exchange(code, code_verifier=verifier)
+    assert refused.status_code == 400
+    assert refused.json()["error"] in ("invalid_grant", "invalid_request")
+    assert refused.headers["cache-control"] == "no-store"
+
+
+@pytest.mark.parametrize("verifier", ["v" * 43, "aZ09-._~" * 16])
+async def test_the_shortest_and_the_longest_verifier_work(browser, verifier):
+    fields = await browser.open_page(code_challenge=challenge(verifier))
+    answer = await browser.submit(fields, *FIRST)
+    code = parse_qs(urlsplit(answer.headers["location"]).query)["code"][0]
+    assert (await browser.exchange(code, code_verifier=verifier)).status_code == 200
+
+
 async def test_a_code_ends_after_a_minute(browser, monkeypatch):
     assert oauth.CODE_TTL <= 60
     monkeypatch.setattr(oauth, "CODE_TTL", 0.05)
@@ -541,6 +651,20 @@ async def test_not_allowed_looks_like_a_wrong_password(app, cookidoo):
     assert answers[0] == answers[1] and login_page.REFUSED in answers[0][1]
 
 
+@pytest.mark.parametrize("space", [" ", "\t", "\r\n", "\u00a0", "\u2003"])
+async def test_space_inside_an_address_is_not_ignored(browser, cookidoo, space):
+    fields = await browser.open_page()
+    spelled = FIRST[0].replace("@", f"{space}@")
+    for _ in range(6):  # a different address: it does not use up the attempts of the real one
+        answer = await browser.submit(fields, spelled, FIRST[1])
+    assert answer.status_code == 429 and cookidoo.requests == []
+    answer = await browser.submit(fields, FIRST[0].replace(".", f"{space}."), FIRST[1])
+    assert answer.status_code == 403 and login_page.REFUSED in answer.text
+    assert cookidoo.requests == []
+    answer = await browser.submit(fields, f"{space}{FIRST[0].upper()}{space}", FIRST[1])
+    assert answer.status_code == 303
+
+
 async def test_a_refusal_takes_a_minimum_time(browser, monkeypatch):
     fields = await browser.open_page()
     monkeypatch.setattr(oauth, "MIN_ANSWER", 0.3)
@@ -587,6 +711,55 @@ async def test_parallel_attempts_do_not_get_around_the_limit(app, cookidoo):
     )
     assert sorted(a.status_code for a in answers) == [403] * 5 + [429] * 7
     assert cookidoo.count("/login-srv/login") == 5
+
+
+async def test_a_flood_of_logins_is_turned_away(app, browser, cookidoo, monkeypatch):
+    monkeypatch.setattr(oauth, "MAX_RUNNING", 4)
+    monkeypatch.setattr(oauth, "MIN_ANSWER", 0.5)
+    await browser.sign_in(FIRST)
+    # Two of the four wait for an earlier form of the same page
+    pages = [await browser.open_page() for _ in range(2)]
+    flood = [
+        asyncio.create_task(Browser.submit(browser, p, f"flood-{n}@example.com", "x"))
+        for n, p in enumerate(pages * 2)
+    ]
+    await asyncio.sleep(0.1)
+    late = await browser.open_page()
+    asked, start = len(cookidoo.requests), time.monotonic()
+    for email in (STRANGER, SECOND[0]):  # whoever it is
+        answer = await browser.submit(late, email, SECOND[1])
+        assert answer.status_code == 429 and login_page.TOO_MANY in answer.text
+    assert time.monotonic() - start < 0.3 and len(cookidoo.requests) == asked
+    # People who are signed in notice nothing
+    assert "Apples" in await browser.call("get_shopping_list")
+    assert (await browser.refresh()).status_code == 200
+    assert {(await task).status_code for task in flood} == {403}
+    assert (await browser.submit(late, *SECOND)).status_code == 303
+
+
+async def test_a_login_left_alone_still_takes_its_place(app, browser, monkeypatch):
+    """A browser that goes away does not make room: its login is still running."""
+    monkeypatch.setattr(oauth, "MAX_RUNNING", 1)
+    monkeypatch.setattr(oauth, "MIN_ANSWER", 0.3)
+    fields, other = await browser.open_page(), await browser.open_page()
+    gone = asyncio.create_task(browser.submit(fields, STRANGER, "x"))
+    await asyncio.sleep(0.1)
+    gone.cancel()
+    await asyncio.wait([gone])
+    assert (await browser.submit(other, *FIRST)).status_code == 429
+    await asyncio.sleep(0.3)
+    assert (await browser.submit(other, *FIRST)).status_code == 303
+
+
+async def test_finished_logins_are_forgotten_with_their_page(config, cookidoo, mode, monkeypatch):
+    monkeypatch.setattr(oauth, "REQUEST_TTL", 0.4)
+    server = accounts_mode.create_server(config)
+    async with serving(config, server) as app:
+        browser = Browser(app)
+        assert (await browser.submit(await browser.open_page(), *FIRST)).status_code == 303
+        assert len(server.auth._attempts) == 1
+        await asyncio.sleep(0.5)  # without another login that would clean up
+        assert server.auth._attempts == {}
 
 
 async def test_an_outage_is_not_a_failed_attempt(browser, cookidoo):
@@ -765,6 +938,31 @@ async def test_tool_texts_fit_the_mode(browser):
         assert word not in text
     prompts = (await browser.result("prompts/list"))["result"]["prompts"]
     assert [p["name"] for p in prompts] == ["create_thermomix_recipe"]
+
+
+async def test_answers_do_not_tell_what_others_entered_or_who_is_allowed(app, monkeypatch):
+    """What someone sends comes back in an error. It must look the same whoever else uses it."""
+    monkeypatch.setattr(security, "_secrets", set())
+    for address in (FIRST[0], SECOND[0]):  # as accounts_mode.run() does
+        security.register_secret(address)
+    first = Browser(app)
+    await first.sign_in(FIRST)
+
+    async def echo(value: str) -> str:
+        recipe = json.dumps({"name": "x", "ingredients": ["a"], "steps": ["b"], "servings": value})
+        return await first.call("upload_custom_recipe", recipe_json=recipe)
+
+    with security.masked("password-of-another"):
+        for value in (SECOND[0], STRANGER, "password-of-another", "password-of-nobody"):
+            assert value in await echo(value)
+            assert ("***" in security.redact_log(value)) == (
+                value in (SECOND[0], "password-of-another")
+            )
+    # Their own values and the general patterns are still masked
+    assert FIRST[0] not in await echo(FIRST[0])
+    token = first.tokens["access_token"]
+    assert token.partition(".")[2] not in await echo(token)
+    assert "abcdef0123" not in await echo("Bearer abcdef0123")
 
 
 # --- What is left behind ---------------------------------------------------------------------

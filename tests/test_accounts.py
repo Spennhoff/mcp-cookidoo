@@ -242,6 +242,7 @@ async def test_login_while_cookidoo_is_down(accounts, cookidoo):
 async def test_email_case_and_spaces_do_not_matter(tmp_path, cookidoo, mode):
     accounts = Accounts(tmp_path, [f"  {FIRST[0].upper()} "])
     assert accounts.is_allowed(f" {FIRST[0].title()}") and not accounts.is_allowed(SECOND[0])
+    assert not accounts.is_allowed(FIRST[0].replace("@", " @"))  # but inside it does
     grant = await sign_in(accounts, FIRST)
     assert "Apples" in await call(accounts, grant.access_token, "get_shopping_list")
 
