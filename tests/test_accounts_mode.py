@@ -22,6 +22,7 @@ import login_attempts
 import login_page
 import oauth
 import security
+import server
 from accounts_mode import Config
 from tests.conftest import FIRST, SECOND, forms
 
@@ -150,8 +151,22 @@ def config(tmp_path):
 @asynccontextmanager
 async def serving(config):
     app = accounts_mode.create_server(config).http_app(stateless_http=True)
-    async with app.router.lifespan_context(app):
+    started, stop = asyncio.Event(), asyncio.Event()
+
+    async def live():  # in one task: pytest runs the two halves of a fixture in different ones
+        async with app.router.lifespan_context(app):
+            started.set()
+            await stop.wait()
+
+    task = asyncio.create_task(live())
+    waiting = asyncio.create_task(started.wait())
+    await asyncio.wait([task, waiting], return_when=asyncio.FIRST_COMPLETED)
+    waiting.cancel()
+    try:
         yield app
+    finally:
+        stop.set()
+        await task
 
 
 @pytest.fixture
@@ -174,7 +189,7 @@ def browser(app):
 async def test_from_registration_to_a_tool_call(browser):
     refused = await browser.rpc("tools/list")
     assert refused.status_code == 401
-    link = re.search(r'resource_metadata="([^"]+)"', refused.headers["www-authenticate"])[1]
+    (link,) = re.findall(r'resource_metadata="([^"]+)"', refused.headers["www-authenticate"])
     assert link == f"{URL}/.well-known/oauth-protected-resource/mcp"
     resource = (await browser.http.get(link)).json()
     assert resource["resource"] == f"{URL}/mcp"
@@ -461,7 +476,7 @@ async def test_the_page_protects_itself(browser):
     assert "unsafe" not in headers["content-security-policy"]
     # Scripts and styles are allowed by their hash
     for tag, rule in (("script", "script-src"), ("style", "style-src")):
-        text = re.search(rf"<{tag}>(.*?)</{tag}>", browser.page.text, re.S)[1]
+        (text,) = re.findall(rf"<{tag}>(.*?)</{tag}>", browser.page.text, re.S)
         digest = base64.b64encode(hashlib.sha256(text.encode()).digest()).decode()
         assert policy[rule] == f"'sha256-{digest}'"
     assert headers["cache-control"] == "no-store" and headers["referrer-policy"] == "no-referrer"
@@ -548,9 +563,7 @@ async def test_too_many_failures_lock_the_address(browser, cookidoo, email, monk
     assert len(cookidoo.requests) == asked
     # Someone else can still sign in, and the lock ends
     assert (await browser.submit(await browser.open_page(), *SECOND)).status_code == 303
-    now = time.monotonic()
     monkeypatch.setattr(login_attempts, "WINDOW", 0)
-    assert time.monotonic() >= now
     answer = await browser.submit(fields, email, FIRST[1])
     assert answer.status_code == (303 if email == FIRST[0] else 403)
 
@@ -690,7 +703,7 @@ async def test_redirects_stay_on_https(app):
         transport=httpx.ASGITransport(app=app), base_url="http://cookidoo.example.com"
     )
     answer = await http.post("/mcp/")
-    assert answer.status_code == 404 or answer.headers["location"] == f"{URL}/mcp"
+    assert answer.status_code == 307 and answer.headers["location"] == f"{URL}/mcp"
 
 
 async def test_health_and_unknown_paths(browser):
@@ -700,12 +713,38 @@ async def test_health_and_unknown_paths(browser):
         assert (await browser.http.get(path)).status_code == 404
 
 
+async def test_websockets_are_refused(app):
+    sent = []
+
+    async def send(message):
+        sent.append(message)
+
+    await app({"type": "websocket", "path": "/mcp", "headers": []}, None, send)
+    assert sent == [{"type": "websocket.close", "code": 1008}]
+
+
+async def test_access_that_ends_between_check_and_request_is_a_401(browser, monkeypatch):
+    await browser.sign_in(FIRST)
+
+    def ended(*args):
+        raise accounts_module.SignInRequired
+
+    monkeypatch.setattr(accounts_module.Accounts, "open", ended)
+    answer = await browser.rpc("tools/list")
+    assert answer.status_code == 401 and "resource_metadata" in answer.headers["www-authenticate"]
+
+
+def test_a_damaged_key_stops_the_start(config, mode):
+    config.data_dir.mkdir()
+    (config.data_dir / "server.key").write_bytes(b"short")
+    with pytest.raises(ValueError, match="damaged"):
+        accounts_mode.create_server(config)
+
+
 # --- Tools -----------------------------------------------------------------------------------
 
 
 async def test_every_tool_but_the_photo_upload(browser, cookidoo):
-    import server
-
     await browser.sign_in(FIRST)
     tools = (await browser.result("tools/list"))["result"]["tools"]
     everything = {t.name for t in await server.mcp.list_tools()}

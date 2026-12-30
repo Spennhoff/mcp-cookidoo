@@ -14,6 +14,10 @@ short text for the model. Everything that talks to Cookidoo goes through the ser
 | `cookidoo_service.py` | `CookidooSettings` (from the environment), `CookidooService`: login and session, one method per Cookidoo operation, device resolution, the mode catalog |
 | `accounts.py` | Several people on one server: `Accounts` (log in, check, open, renew, revoke), the service of one person for one call, renewal of Cookidoo tokens |
 | `account_store.py` | The encrypted sign-ins on disk: keys, token rotation, removal |
+| `accounts_mode.py` | The mode for several people: settings, tool list (`PeopleTools`), start. Imported only when the mode is on |
+| `oauth.py` | Its sign-in: the OAuth server (`SignIns`), the checks around every request (`Gate`, `OpenAccount`) |
+| `login_page.py` | The HTML of the login page, its texts and security headers |
+| `login_attempts.py` | The limit on failed logins per e-mail address |
 | `schemas.py` | Pydantic models of the recipe JSON: `CustomRecipe`, `Step`, the settings per mode |
 | `guided.py` | Steps ↔ Cookidoo annotations: writes settings into the step text (en/fr/de) and back (`to_instruction`, `from_raw`) |
 | `devices.py` | TM5/TM6/TM7 limits (`MODE_RULES`), `check_steps`, `ModeCatalog`, the editor-page parser |
@@ -48,8 +52,8 @@ short text for the model. Everything that talks to Cookidoo goes through the ser
 
 ## Several accounts
 
-The core for a server that several people use, each with their own Cookidoo account. No
-transport uses it yet; stdio and HTTP with a bearer token work as described above.
+A server that several people use, each with their own Cookidoo account
+(`COOKIDOO_MCP_ACCOUNTS=1`). stdio and HTTP with a bearer token work as described above.
 
 - **One person per call.** `server.use_accounts()` turns the mode on. `Accounts.open(token)`
   puts a service for that person into a context variable, and `server._get_service()` returns
@@ -74,6 +78,31 @@ transport uses it yet; stdio and HTTP with a bearer token work as described abov
   renewal logs the days since the last successful one, and nothing about whose it was.
 - **Removal.** How long a Cookidoo sign-in lasts without use is not known. An entry whose
   Cookidoo token was not renewed for **180 days** is removed (checked at start and daily).
+
+### Signing in
+
+```
+/register ─ client ID (signed) ─► /authorize ─ request (signed) ─► /login ─ code ─► Claude ─► /token
+```
+
+- **Building blocks.** Discovery, registration, token and revocation handlers come from the `mcp`
+  package and FastMCP. `/authorize` is our own: the package's handler takes a missing
+  `code_challenge_method` for S256. Scopes are ignored, as there is one kind of access.
+- **No storage for strangers.** A client ID is random with a MAC, a client secret is derived from
+  the ID, and the login page carries its authorization request with a MAC. The key is
+  `server.key` in the data folder. In memory are only successful logins until Claude collects the
+  code (60 seconds), and the failed attempts.
+- **The form** is bound to the browser by a cookie and a MAC over cookie and request. `Origin` does
+  not help there: with `Referrer-Policy: no-referrer`, browsers send `null` for the page's own form.
+  Sending the same form twice shares one login and one answer.
+- **Around a request:** `Gate` (health, host, origin, errors as 401 or 503) → FastMCP's bearer check,
+  which calls `Accounts.authorize()` → `OpenAccount`, which runs the request inside
+  `Accounts.open()`.
+- **Tools** come from `server.mcp`; `PeopleTools` leaves out the image upload and adapts texts that
+  name environment variables. A new tool that reads files of the server belongs in
+  `HIDDEN_TOOLS`.
+- **Two copies of `server`.** Started directly, `server.py` is the module `__main__`, and the tools
+  import a second copy named `server`. The mode uses only the latter.
 
 ## Recipe steps and devices
 

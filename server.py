@@ -551,12 +551,20 @@ def exit_on_stop_signals() -> None:
         signal.signal(signum, _exit_now)
 
 
+def _accounts_wanted() -> bool:
+    value = (os.getenv("COOKIDOO_MCP_ACCOUNTS") or "").strip().lower()
+    if value not in ("", "0", "false", "1", "true"):
+        raise ValueError("COOKIDOO_MCP_ACCOUNTS must be 1 (on) or 0 (off)")
+    return value in ("1", "true")
+
+
 def main(argv: list[str] | None = None) -> None:
     """
     Run the server over stdio (default) or HTTP.
 
     HTTP binds to 127.0.0.1 unless COOKIDOO_MCP_HOST is set. Any other host requires
     COOKIDOO_MCP_TOKEN, which clients then send as `Authorization: Bearer <token>`.
+    With COOKIDOO_MCP_ACCOUNTS, several people sign in instead: see accounts_mode.py.
     """
     parser = argparse.ArgumentParser(description="Cookidoo MCP server")
     parser.add_argument(
@@ -567,6 +575,15 @@ def main(argv: list[str] | None = None) -> None:
     parser.add_argument("--host", default=os.getenv("COOKIDOO_MCP_HOST") or "127.0.0.1")
     parser.add_argument("--port", type=int, default=int(os.getenv("COOKIDOO_MCP_PORT") or "8000"))
     args = parser.parse_args(argv)
+
+    try:
+        if _accounts_wanted():
+            import accounts_mode  # imports this module, and only this mode needs it
+
+            accounts_mode.run(args.transport, args.host, args.port)
+            return
+    except ValueError as e:
+        parser.exit(2, f"error: {e}\n")
 
     if args.transport == "stdio":
         exit_on_stop_signals()

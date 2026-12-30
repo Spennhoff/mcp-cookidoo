@@ -205,8 +205,7 @@ def test_the_process_keeps_people_signed_in_over_a_restart(tmp_path):
         assert running.http.post("/mcp", json={}).status_code == 401
         renewal = {"grant_type": "refresh_token", "refresh_token": tokens["refresh_token"]}
         assert running.http.post("/token", data={**data, **renewal}).status_code == 200
-        listed = call(running, tokens["access_token"], "get_thermomix_modes")
-        assert "dough" in listed
+        assert "Milk" in call(running, tokens["access_token"], "get_shopping_list")
     finally:
         log2 = running.stop()
     for text in (log, log2):

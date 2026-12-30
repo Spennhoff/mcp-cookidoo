@@ -41,6 +41,10 @@ cp .env.example .env   # then fill in your Cookidoo credentials
 | `COOKIDOO_MCP_HOST` | `127.0.0.1` | HTTP bind address. Any non-loopback address requires `COOKIDOO_MCP_TOKEN` |
 | `COOKIDOO_MCP_PORT` | `8000` | HTTP port |
 | `COOKIDOO_MCP_TOKEN` | — | Bearer token for HTTP mode, at least 32 characters (e.g. `openssl rand -hex 32`) |
+| `COOKIDOO_MCP_ACCOUNTS` | `0` | `1`: several people, each with their own account (see [Several people](#several-people)) |
+| `COOKIDOO_MCP_PUBLIC_URL` | — | Several people only: the public `https://` address, without a path |
+| `COOKIDOO_MCP_DATA_DIR` | — | Several people only: folder for the encrypted sign-ins |
+| `COOKIDOO_MCP_ALLOWED_EMAILS` | — | Several people only: Cookidoo e-mail addresses that may sign in, separated by commas |
 | `COOKIDOO_TEST_EMAIL`, `COOKIDOO_TEST_PASSWORD` | — | Live tests only: a dedicated test account (see [Live tests](#live-tests)) |
 | `COOKIDOO_TEST_COUNTRY`, `COOKIDOO_TEST_LANGUAGE` | `ch`, `de-CH` | Live tests only: the test account's site |
 | `HTTPS_PROXY`, `NO_PROXY` | — | Egress proxy for the calls to Cookidoo, if the host can only reach the internet through one (`HTTP_PROXY` and lower-case names work too). HTTPS goes through it as a `CONNECT` tunnel, certificates are still checked |
@@ -146,6 +150,69 @@ this stops web pages from reaching it through DNS rebinding. Behind a reverse pr
 another host name, set a token.
 
 Use `server.py` rather than `fastmcp run … --transport http`, which skips these checks.
+
+### Several people
+
+One server for a few people you know, for example a family. Everyone adds it as a custom
+connector on claude.ai, signs in with their own Cookidoo account on a login page (in German) and
+then uses it in the Claude apps too. Nobody's password is stored. Only Claude can connect: the
+one callback address accepted is `https://claude.ai/api/mcp/auth_callback`.
+
+You need a public `https` address, with a reverse proxy or tunnel that ends TLS and keeps the
+`Host` header. The server must be reachable from Anthropic's cloud without another login in front.
+
+```yaml
+services:
+  cookidoo:
+    image: ghcr.io/herp75/mcp-cookidoo:edge
+    environment:
+      COOKIDOO_MCP_ACCOUNTS: "1"
+      COOKIDOO_MCP_TRANSPORT: http
+      COOKIDOO_MCP_HOST: 0.0.0.0            # inside the container
+      COOKIDOO_MCP_PUBLIC_URL: https://cookidoo.example.com
+      COOKIDOO_MCP_DATA_DIR: /data
+      COOKIDOO_MCP_ALLOWED_EMAILS: ${COOKIDOO_MCP_ALLOWED_EMAILS}   # from .env
+    volumes: ["cookidoo-data:/data"]
+    ports: ["127.0.0.1:8000:8000"]          # for the proxy on the same machine
+    read_only: true
+    cap_drop: [ALL]
+    mem_limit: 256m                         # uses about 90 MB
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://127.0.0.1:8000/health"]
+volumes:
+  cookidoo-data:
+```
+
+With a folder of the host instead of a volume, it must belong to user 10001. Then add
+`https://cookidoo.example.com/mcp` as a custom connector in Claude.
+
+The server does not start if a setting is missing, or if `COOKIDOO_MCP_TOKEN`, `COOKIDOO_EMAIL` or
+`COOKIDOO_PASSWORD` is set as well. The site is always `de` / `de-DE`; `COOKIDOO_COUNTRY`,
+`COOKIDOO_LANGUAGE`, `COOKIDOO_DEVICE` and `COOKIDOO_IMAGE_DIRS` are not used. All tools are there
+except `upload_custom_recipe_image`, which reads files on the server.
+
+- **Taking someone's access away:** remove the address from `COOKIDOO_MCP_ALLOWED_EMAILS` and
+  recreate the container. Their next call and the renewal of their access are refused.
+- **Signing everyone out:** stop the server and empty the data folder. Everyone then removes the
+  connector in Claude and adds it again.
+- **Restarts and updates** keep everyone signed in, as long as the volume stays. Run only one
+  container per volume.
+- **Failed logins:** 5 per address within 15 minutes, then that address has to wait. Access that
+  exists goes on. The count is kept in memory and starts anew with the server.
+- **Signing in again** is needed when Cookidoo ends the sign-in (for example after a new
+  password), or after 180 days without use.
+
+Limits you should know, and tell the people who use it:
+
+- Passwords (while signing in) and Cookidoo tokens (during each call) are briefly in the server's
+  memory in plain text. Whoever runs the server could change it to record them.
+- Whoever ends TLS, for example a tunnel provider, can technically read passwords, tokens and
+  answers too.
+- It uses Cookidoo's private interface, which may conflict with the terms of use. In the worst case
+  Cookidoo blocks an account.
+
+To look at the login page without a Cookidoo account: `uv run tests/preview_accounts.py`.
 
 ### Development
 
@@ -296,7 +363,8 @@ Catalogue recipes are Vorwerk's content: keep the backup private, never in a pub
 ## Security
 
 - The server stores your real Cookidoo password (Cookidoo has no OAuth): use a unique password.
-- Prefer stdio. Use HTTP only with a token, on a trusted network.
+- Prefer stdio. Use HTTP only with a token, on a trusted network, or in the mode for
+  [several people](#several-people), which is made for the internet and stores no password.
 - TLS certificate verification is always on; secrets are redacted from logs and error messages.
 - Recipe content is untrusted input to the model. Keep your client's approval prompt on for
   write tools.

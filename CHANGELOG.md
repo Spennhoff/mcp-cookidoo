@@ -7,10 +7,12 @@
   (Cookidoo's cooking history, as in the app), newest first, with time, title, recipe ID and
   type (Cookidoo or custom recipe). `since` (date or ISO timestamp) and `limit` narrow it down.
   Read only: one GET to the endpoint Cookidoo lists as `organize:api-cooking-history`
-- Groundwork for a server that several people use, each with their own Cookidoo account:
-  encrypted sign-ins, separate accounts and caches per call, renewal of Cookidoo tokens (see
-  docs/architecture.md, "Several accounts"). Nothing turns it on yet; stdio and HTTP with a
-  bearer token work as before. `cryptography` is now a direct dependency
+- **Several people on one server** (`COOKIDOO_MCP_ACCOUNTS=1`): everyone connects Claude with their
+  own Cookidoo account. OAuth with PKCE and client registration, a login page, a list of allowed
+  e-mail addresses, a limit on failed logins, and encrypted sign-ins that survive a restart. No
+  password is stored. All tools except `upload_custom_recipe_image`. See the README, "Several
+  people". stdio and HTTP with a bearer token work as before. `cryptography` is now a direct
+  dependency
 
 ### Fixed
 - `upload_custom_recipe`: when Cookidoo refuses to fill the recipe it just created (400), the
