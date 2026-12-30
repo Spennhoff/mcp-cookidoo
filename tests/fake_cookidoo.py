@@ -45,6 +45,9 @@ class CookidooServer:
         self.gate: asyncio.Event | None = None  # holds token renewals back until it is set
         self.renewing = asyncio.Event()  # a renewal has arrived
         self.token_answer: tuple[int, str] | None = None  # instead of a renewal
+        self.writes: list[str] = []  # changes carried out, as "METHOD path"
+        self.after_write: Callable[[], None] | None = None
+        self.write_answer: Callable[[web.Request], Any] | None = None  # instead of a success
         self.login_status = 200  # of the page that takes the password
         self._states: dict[str, str] = {}
         self._codes: dict[str, Account] = {}
@@ -58,6 +61,11 @@ class CookidooServer:
         app.router.add_get("/shopping/de-DE", self._shopping)
         app.router.add_get("/created-recipes/de-DE", self._recipes)
         app.router.add_get("/created-recipes/de-DE/{id}/edit/{page}", self._editor)
+        app.router.add_get("/created-recipes/de-DE/{id}", self._recipe)
+        for method in ("POST", "PUT", "PATCH", "DELETE"):
+            app.router.add_route(
+                method, "/{service:shopping|created-recipes}/{rest:.+}", self._write
+            )
         self.server = TestServer(app)
         self.url = ""
 
@@ -178,8 +186,14 @@ class CookidooServer:
         )
 
     async def _recipes(self, request: web.Request) -> web.Response:
-        account = self._account(request)
-        recipe = {
+        return web.json_response({"items": [self._content(self._account(request))]})
+
+    async def _recipe(self, request: web.Request) -> web.Response:
+        return web.json_response(self._content(self._account(request)))
+
+    @staticmethod
+    def _content(account: Account) -> dict[str, Any]:
+        return {
             "recipeId": account.recipe_id,
             "recipeContent": {
                 "name": account.item,
@@ -191,7 +205,20 @@ class CookidooServer:
                 "totalTime": 60,
             },
         }
-        return web.json_response({"items": [recipe]})
+
+    async def _write(self, request: web.Request) -> web.Response:
+        account = self._account(request)
+        self.writes.append(f"{request.method} {request.path}")
+        if self.write_answer:
+            return self.write_answer(request)
+        if self.after_write:
+            self.after_write()
+        return web.json_response({"recipeId": account.recipe_id, "data": []})
+
+    def end_sign_ins(self) -> None:
+        """Drop every token, as if the passwords had been changed."""
+        self.access.clear()
+        self.refresh.clear()
 
     async def _editor(self, request: web.Request) -> web.Response:
         account = self._account(request)

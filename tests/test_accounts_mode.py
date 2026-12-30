@@ -350,6 +350,39 @@ async def test_a_call_that_worked_anyway_keeps_its_answer(browser, cookidoo):
     assert (await browser.rpc("tools/list")).status_code == 401
 
 
+RECIPE = json.dumps({"name": "Soup", "ingredients": ["1 onion"], "steps": ["Cook the onion."]})
+UPLOAD = ("upload_custom_recipe", {"recipe_json": RECIPE, "device": "TM6"})
+SHOPPING = (
+    "add_recipes_to_shopping_list",
+    {"recipe_ids": ["r1"], "custom_recipe_ids": ["01CUSTOM"]},
+)
+
+
+@pytest.mark.parametrize("call", [UPLOAD, SHOPPING])
+async def test_a_call_that_changed_something_keeps_its_message(browser, cookidoo, call):
+    """Cookidoo ends the sign-in between two steps: what was done must not go unnoticed."""
+    tool, args = call
+    await browser.sign_in(FIRST)
+    cookidoo.after_write = cookidoo.end_sign_ins
+    message = await browser.call(tool, **args)
+    assert len(cookidoo.writes) == 1 and "sign in again" in message
+    if call is UPLOAD:
+        recipe_id = cookidoo.accounts[FIRST[0]].recipe_id
+        assert f"created the empty recipe {recipe_id}" in message
+        assert "update_custom_recipe" in message
+    answer = await browser.rpc("tools/list")
+    assert answer.status_code == 401 and "resource_metadata" in answer.headers["www-authenticate"]
+
+
+@pytest.mark.parametrize("call", [UPLOAD, SHOPPING])
+async def test_a_change_refused_at_once_is_a_401(browser, cookidoo, call):
+    await browser.sign_in(FIRST)
+    cookidoo.end_sign_ins()
+    answer = await browser.rpc("tools/call", {"name": call[0], "arguments": call[1]})
+    assert answer.status_code == 401 and "resource_metadata" in answer.headers["www-authenticate"]
+    assert cookidoo.writes == []
+
+
 @pytest.mark.parametrize("hold", [60, 0])
 async def test_a_long_call_starts_its_answer_before_a_proxy_gives_up(monkeypatch, hold):
     monkeypatch.setattr(oauth, "HOLD", hold)

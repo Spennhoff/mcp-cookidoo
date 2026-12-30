@@ -4,6 +4,7 @@ cookidoo-api talks to a local Cookidoo stand-in (tests/fake_cookidoo.py).
 """
 
 import asyncio
+import contextlib
 import json
 import logging
 import os
@@ -14,6 +15,7 @@ from contextlib import asynccontextmanager
 import httpx
 import pytest
 from aiohttp import web
+from cookidoo_api import CookidooException
 from cryptography.exceptions import InvalidTag
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 from fastmcp import Client
@@ -420,6 +422,35 @@ async def test_a_sign_in_revoked_at_cookidoo_ends_within_the_call(accounts, cook
         await call(accounts, grant.access_token, "get_shopping_list")
     with pytest.raises(SignInRequired):
         await accounts.authorize(grant.access_token)
+
+
+@pytest.mark.parametrize(
+    ("answer", "wrote"),
+    [
+        (lambda _: web.json_response({"data": []}), True),
+        (lambda _: web.Response(status=500), True),  # it may have been carried out
+        (lambda _: web.Response(status=400), True),
+        (lambda request: request.transport.abort(), True),  # no answer
+        (lambda _: web.Response(status=401), False),
+    ],
+)
+async def test_whether_a_call_changed_something(accounts, cookidoo, monkeypatch, answer, wrote):
+    grant = await sign_in(accounts, FIRST)
+    cookidoo.write_answer = answer
+    async with accounts.open(grant.access_token) as service:
+        await service.get_shopping_list()
+        assert not service.wrote
+        with contextlib.suppress(CookidooException):
+            await service.add_recipes_to_shopping_list(["r1"], [])
+        assert cookidoo.writes and service.wrote == wrote
+
+
+async def test_a_change_repeated_with_a_new_token_counts(accounts, cookidoo):
+    grant = await sign_in(accounts, FIRST)
+    cookidoo.access.clear()
+    async with accounts.open(grant.access_token) as service:
+        await service.add_recipes_to_shopping_list(["r1"], [])
+        assert cookidoo.renewals == 1 and len(cookidoo.writes) == 1 and service.wrote
 
 
 # --- Refused or not available ----------------------------------------------------------------
