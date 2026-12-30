@@ -38,7 +38,7 @@ cp .env.example .env   # then fill in your Cookidoo credentials
 | `COOKIDOO_DEVICE` | — (detected) | Thermomix recipes are written for (`TM5`, `TM6`, `TM7`). Unset: from the devices linked to the account (TM6 rules if a TM6 is among them), else TM6 |
 | `COOKIDOO_IMAGE_DIRS` | — (upload disabled) | Folders `upload_custom_recipe_image` may read images from, separated by `:` (`;` on Windows) |
 | `COOKIDOO_MCP_TRANSPORT` | `stdio` | `stdio` or `http` (same as `--transport`) |
-| `COOKIDOO_MCP_HOST` | `127.0.0.1` | HTTP bind address. Any non-loopback address requires `COOKIDOO_MCP_TOKEN` |
+| `COOKIDOO_MCP_HOST` | `127.0.0.1` | HTTP bind address. Any non-loopback address requires `COOKIDOO_MCP_TOKEN`, except with `COOKIDOO_MCP_ACCOUNTS=1`, where people sign in and that token must not be set |
 | `COOKIDOO_MCP_PORT` | `8000` | HTTP port |
 | `COOKIDOO_MCP_TOKEN` | — | Bearer token for HTTP mode, at least 32 characters (e.g. `openssl rand -hex 32`) |
 | `COOKIDOO_MCP_ACCOUNTS` | `0` | `1`: several people, each with their own account (see [Several people](#several-people)) |
@@ -161,10 +161,13 @@ one callback address accepted is `https://claude.ai/api/mcp/auth_callback`.
 You need a public `https` address, with a reverse proxy or tunnel that ends TLS and keeps the
 `Host` header. The server must be reachable from Anthropic's cloud without another login in front.
 
+In the example, put in the owner of the repository your image is built from, and a tag that
+contains this mode. Images of other repositories may not have it.
+
 ```yaml
 services:
   cookidoo:
-    image: ghcr.io/herp75/mcp-cookidoo:edge
+    image: ghcr.io/<owner>/mcp-cookidoo:<tag>
     environment:
       COOKIDOO_MCP_ACCOUNTS: "1"
       COOKIDOO_MCP_TRANSPORT: http
@@ -199,7 +202,8 @@ except `upload_custom_recipe_image`, which reads files on the server.
 - **Restarts and updates** keep everyone signed in, as long as the volume stays. Run only one
   container per volume.
 - **Failed logins:** 5 per address within 15 minutes, then that address has to wait. Access that
-  exists goes on. The count is kept in memory and starts anew with the server.
+  exists goes on. The count is kept in memory and starts anew with the server. More than 200
+  logins at the same time are turned away with the same message.
 - **Signing in again** is needed when Cookidoo ends the sign-in (for example after a new
   password), or after 180 days without use.
 
@@ -238,7 +242,7 @@ safety layer on top of your client's approval prompt.
 | `upload_custom_recipe` | write | Create a custom recipe from that JSON, for a Thermomix |
 | `update_custom_recipe` | destructive | Replace an existing custom recipe with that JSON |
 | `copy_recipe_to_custom` | write | Copy a catalogue recipe into a new custom recipe, to adapt it |
-| `upload_custom_recipe_image` | destructive | Set a custom recipe's photo from a local image (see `COOKIDOO_IMAGE_DIRS`) |
+| `upload_custom_recipe_image` | destructive | Set a custom recipe's photo from a local image (see `COOKIDOO_IMAGE_DIRS`). Not available with [several people](#several-people) |
 | `delete_custom_recipe` † | destructive | Permanently delete a custom recipe |
 | **Shopping list** | | |
 | `get_shopping_list` | read | Recipes, ingredients and hand-added items, with ticked state and IDs |

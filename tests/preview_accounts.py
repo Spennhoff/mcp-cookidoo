@@ -33,6 +33,7 @@ from login_attempts import LoginAttempts  # noqa: E402
 from tests.fake_cookidoo import Account, CookidooServer  # noqa: E402
 
 PASSWORD = "password"
+VERIFIER = b"preview-" + b"v" * 43
 PERSON, OUTAGE, LOCKED = "person@example.com", "outage@example.com", "locked@example.com"
 
 
@@ -78,7 +79,7 @@ async def login_address(url: str, key_file: Path) -> str:
     """What Claude would open, for a client registered with this server's key."""
     signer = oauth.Signer(key_file)
     name = "p" + "0" * 32
-    challenge = hashlib.sha256(b"preview").digest()
+    challenge = hashlib.sha256(VERIFIER).digest()
     query = {
         "response_type": "code",
         "client_id": f"{name}.{signer.mac('client', name)}",

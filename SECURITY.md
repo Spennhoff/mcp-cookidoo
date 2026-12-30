@@ -19,8 +19,9 @@ Only the latest release receives security fixes.
 - **Run it locally over stdio** (the default). The MCP client starts it as a child
   process; nothing listens on the network.
 - **HTTP mode** (`--transport http`) binds to `127.0.0.1` by default. Binding to any other
-  host requires `COOKIDOO_MCP_TOKEN` (at least 32 random characters), which every request
-  must send as `Authorization: Bearer <token>`. The server refuses to start otherwise.
+  host requires `COOKIDOO_MCP_TOKEN` (at least 32 random characters; the mode for several people
+  has a sign-in instead), which every request must send as `Authorization: Bearer <token>`.
+  The server refuses to start otherwise.
   Without a token, requests must carry a loopback `Host` and, if any, a loopback `Origin`
   (DNS-rebinding protection; FastMCP does not check either). WebSocket requests are refused.
   Only use it on a trusted network; it does not terminate TLS itself, so put it behind a
@@ -30,20 +31,26 @@ Only the latest release receives security fixes.
   the internet, and anyone can register a client and open the login page. In short:
   - *OAuth:* authorization code with PKCE (S256 only, never assumed), and exactly one callback
     address, Claude's, checked at registration and authorization. Codes work once, for 60
-    seconds, only for their client, callback and challenge. Refresh tokens are replaced on use and
-    bound to their client. The server fetches no address a client names (no client ID metadata
-    documents).
+    seconds, only for their client, callback and challenge; a verifier must have the form RFC 7636
+    asks for. Refresh tokens are replaced on use and bound to their client. A replaced one can be
+    repeated for 60 seconds, in case the answer got lost, but not once a token it led to was
+    renewed; then all others of that sign-in end at once. The server fetches no address a client
+    names (no client ID metadata documents).
   - *Nothing to fill up:* registrations and authorizations under way are signed, not stored.
     They cannot use up space or push out anybody's sign-in. Registrations therefore do not
     expire; one alone gives no access. The signing key (`server.key`) opens no sign-in.
   - *Passwords* are used for one login at Cookidoo and dropped. Addresses not on the list never
-    reach Cookidoo. They get the same answer as a wrong password, after at least 3 seconds. What
+    reach Cookidoo; upper case and space around an address do not matter, space inside does. They
+    get the same answer as a wrong password, after at least 3 seconds. What
     can still hint at the list: a login at Cookidoo that takes longer than that, and an outage,
     which only allowed addresses can notice.
   - *Failed logins:* 5 per address in 15 minutes, counted for every address, also for parallel
     attempts. Anyone who knows an address can lock new sign-ins for it this way; existing access
     goes on. The count is in memory and starts anew with the server. Up to 50,000 addresses that
     are not allowed are remembered; beyond that the oldest are forgotten, never allowed ones.
+  - *Floods of logins:* at most 200 at the same time, over all addresses. More are turned away at
+    once, without asking Cookidoo. A flood can keep people from signing in while it lasts, but
+    does not touch existing access.
   - *Login page:* no external files, script and style only by hash, no framing, `no-store`,
     `no-referrer`; the form is bound to the browser that opened it.
   - *Behind a proxy:* `Host` and `Origin` must match the public address. `X-Forwarded-*` headers are
@@ -57,8 +64,10 @@ Only the latest release receives security fixes.
 - **TLS certificate verification is always on** for connections to Cookidoo. There is no
   switch to disable it, and CI fails on code that would.
 - **Secrets are redacted** from logs and from error messages returned to the model
-  (password, tokens, `Authorization` headers, cookies). Login tokens stay in memory, except in
-  the mode for several people, which stores them encrypted.
+  (password, tokens, `Authorization` headers, cookies). With several people, logs are masked
+  with everybody's values, but an error message only with those of the person asking: otherwise
+  it would tell whether a value they sent is on the list or in use by someone else. Login tokens
+  stay in memory, except in the mode for several people, which stores them encrypted.
 - **Recipe content is untrusted input.** Recipe names, steps, notes and collection names
   come from Cookidoo and from other users. Tools return them as data; a malicious recipe
   could still try to instruct the model (prompt injection). Keep your MCP client's

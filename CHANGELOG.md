@@ -9,7 +9,7 @@
   Read only: one GET to the endpoint Cookidoo lists as `organize:api-cooking-history`
 - **Several people on one server** (`COOKIDOO_MCP_ACCOUNTS=1`): everyone connects Claude with their
   own Cookidoo account. OAuth with PKCE and client registration, a login page, a list of allowed
-  e-mail addresses, a limit on failed logins, and encrypted sign-ins that survive a restart. No
+  e-mail addresses, limits on failed and on simultaneous logins, and encrypted sign-ins that survive a restart. No
   password is stored. All tools except `upload_custom_recipe_image`. See the README, "Several
   people". stdio and HTTP with a bearer token work as before. `cryptography` is now a direct
   dependency

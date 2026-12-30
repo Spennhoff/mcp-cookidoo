@@ -20,12 +20,14 @@ from pathlib import Path
 from urllib.parse import urlsplit
 
 from fastmcp import FastMCP
+from fastmcp.server.middleware import CallNext, Middleware, MiddlewareContext
 from fastmcp.server.transforms import GetToolNext, Transform
-from fastmcp.tools.base import Tool
+from fastmcp.tools.base import Tool, ToolResult
 from fastmcp.utilities.versions import VersionSpec
+from mcp.types import CallToolRequestParams
 
 import server
-from accounts import Accounts, CookidooUnavailable
+from accounts import Accounts, CookidooUnavailable, current_service
 from oauth import MCP_PATH, SignIns
 from security import register_secret
 
@@ -136,6 +138,26 @@ class PeopleTools(Transform):
         return tool.model_copy(update=changes) if changes else tool
 
 
+class RefusedCalls(Middleware):
+    """
+    Marks a call that failed after Cookidoo ended the sign-in; oauth.OpenAccount answers it with
+    401. A call that worked all the same keeps its answer: after a 401, Claude repeats it.
+    """
+
+    async def on_call_tool(
+        self,
+        context: MiddlewareContext[CallToolRequestParams],
+        call_next: CallNext[CallToolRequestParams, ToolResult],
+    ) -> ToolResult:
+        try:
+            return await call_next(context)
+        except Exception:
+            service = current_service()
+            if service is not None and service.ended:
+                service.refused = True
+            raise
+
+
 def create_server(config: Config) -> FastMCP:
     """
     A server with the tools and prompts of server.mcp behind the sign-in. Serve it with
@@ -168,6 +190,7 @@ def create_server(config: Config) -> FastMCP:
         auth=auth,
         providers=[server.mcp.local_provider],
         transforms=[PeopleTools()],
+        middleware=[RefusedCalls()],
         lifespan=lifespan,
     )
 

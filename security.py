@@ -11,7 +11,9 @@ import json
 import logging
 import re
 from collections import Counter
-from collections.abc import Iterable
+from collections.abc import Iterable, Iterator
+from contextlib import contextmanager
+from contextvars import ContextVar
 from typing import Any
 from urllib.parse import quote, quote_plus, urlsplit
 
@@ -91,6 +93,19 @@ class masked:
             self._forms |= new
             _scoped.update(new)
 
+    @contextmanager
+    def for_answers(self) -> Iterator[None]:
+        """
+        Inside, redact() masks these values only, also those added later. For the answer to one
+        of several people: masking it with the values of the others as well would tell whether
+        a value someone sends is one of them.
+        """
+        reset = _own.set(self)
+        try:
+            yield
+        finally:
+            _own.reset(reset)
+
     def __exit__(self, *exc: object) -> None:
         for form in self._forms:
             _scoped[form] -= 1
@@ -99,10 +114,27 @@ class masked:
         self._forms = set()
 
 
+# Whose values redact() masks; None: all that are known (one account, or no call under way)
+_own: ContextVar[masked | None] = ContextVar("own_secrets", default=None)
+
+
 def redact(text: object) -> str:
-    """Mask passwords, tokens, Authorization headers and cookie values in a text."""
+    """
+    Mask passwords, tokens, Authorization headers and cookie values in a text for an answer.
+    With several people on the server, only the values of the one asking are known here.
+    """
+    own = _own.get()
+    return _mask(text, _secrets | _scoped.keys() if own is None else own._forms)
+
+
+def redact_log(text: object) -> str:
+    """The same for a log, with the values of everybody."""
+    return _mask(text, _secrets | _scoped.keys())
+
+
+def _mask(text: object, values: Iterable[str]) -> str:
     result = str(text)
-    for secret in sorted(_secrets | _scoped.keys(), key=len, reverse=True):
+    for secret in sorted(values, key=len, reverse=True):
         result = result.replace(secret, MASK)
     for pattern in _PATTERNS:
         result = pattern.sub(lambda m: m.group(1) + MASK, result)
@@ -240,17 +272,17 @@ def _redact_record(record: logging.LogRecord) -> None:
         message = record.getMessage()
     except Exception:  # malformed format args: keep the raw message
         message = str(record.msg)
-    record.msg = redact(message)
+    record.msg = redact_log(message)
     record.args = ()
     if record.exc_info and not record.exc_text:
         record.exc_text = logging.Formatter().formatException(record.exc_info)
     if record.exc_text:
-        record.exc_text = redact(record.exc_text)
+        record.exc_text = redact_log(record.exc_text)
         # Formatters print exc_text; handlers that render the exception themselves (rich, as
         # used by FastMCP) would show it unmasked
         record.exc_info = None
     if record.stack_info:
-        record.stack_info = redact(record.stack_info)
+        record.stack_info = redact_log(record.stack_info)
     record._redacted = True  # type: ignore[attr-defined]
 
 

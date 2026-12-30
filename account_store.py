@@ -198,16 +198,18 @@ class AccountStore:
         answer gets lost, the client repeats the request with the token it still has.
 
         Such a repetition does not touch the tokens of the lost answer (a client that asked
-        twice in parallel may have kept them); they end once the new ones are renewed.
+        twice in parallel may have kept them). Once one of the answers is itself renewed, the
+        client has chosen: the other answers and the token they came from end at once.
         """
         entry = self.find(refresh_token, "refresh")
         if entry is None:
             return None
         now = time.time()
         if entry.slot and entry.slot.expires is None:
-            for generation in entry.file.generations:
-                generation.access.retire(now)
-                generation.refresh.retire(now)
+            used = next(g for g in entry.file.generations if g.refresh is entry.slot)
+            used.access.retire(now)
+            used.refresh.retire(now)
+            entry.file.generations = [used]
         grant = self._add_generation(entry, now)
         self.save(entry)
         return grant

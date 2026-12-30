@@ -71,11 +71,14 @@ MCP_PATH = "/mcp"
 REQUEST_TTL = 3600  # seconds a login page can be used; longer than a locked address has to wait
 CODE_TTL = 60  # seconds Claude has to collect a sign-in
 MIN_ANSWER = 3.0  # seconds a refused login takes at least: Cookidoo is not asked for everyone
+MAX_RUNNING = 200  # logins at the same time, over all addresses
+HOLD = 60  # seconds an answer is held back at most, in case the call ends in a 401
 MAX_BODY = 16 * 1024  # bytes
 MAX_STATE = 2048  # characters; it travels in the address of the login page
 
 _CHALLENGE = re.compile(r"[A-Za-z0-9_-]{43}")
 _CLIENT = re.compile(r"([ps][0-9a-f]{32})\.[A-Za-z0-9_-]{43}")
+_VERIFIER = re.compile(r"[A-Za-z0-9._~-]{43,128}")  # RFC 7636, section 4.1
 _COOKIE = re.compile(r"[A-Za-z0-9_-]{43}")
 
 
@@ -136,7 +139,6 @@ class _Attempt:
     """A login for an authorization request; the same form sent twice shares it."""
 
     form: str  # which e-mail and password, as a MAC
-    expires_at: float  # when the authorization request ends
     task: asyncio.Task[str] = field(init=False)  # returns the address that leads back to Claude
     signed_in_at: float | None = None
 
@@ -213,7 +215,13 @@ def _header(scope: dict, name: bytes) -> list[str]:
 
 
 class OpenAccount:
-    """ASGI middleware: MCP requests run in the Cookidoo account of the person asking."""
+    """
+    ASGI middleware: MCP requests run in the Cookidoo account of the person asking.
+
+    An answer starts (status 200) before the tool runs. It is held back until there is a result,
+    so that a call can still be answered with 401 if Cookidoo ends the sign-in meanwhile. After
+    HOLD seconds it starts all the same: a proxy would give up on a request without an answer.
+    """
 
     def __init__(self, app: Any, accounts: Accounts):
         self.app = app
@@ -225,8 +233,33 @@ class OpenAccount:
         if scope["type"] != "http" or scope["path"] != MCP_PATH or token is None:
             await self.app(scope, receive, send)
             return
-        async with self._accounts.open(token.token):
-            await self.app(scope, receive, send)
+        held: list[Any] | None = []  # None: the answer has started
+        start = time.monotonic()
+
+        async with self._accounts.open(token.token) as service:
+
+            async def hold(message: Any) -> None:
+                nonlocal held
+                if held is not None:
+                    if service.refused:
+                        return
+                    held.append(message)
+                    body = message.get("body", b"")
+                    # Lines with a colon in front only keep the connection open
+                    waiting = message["type"] == "http.response.start" or (
+                        message.get("more_body", False) and (not body or body.startswith(b":"))
+                    )
+                    if waiting and time.monotonic() - start < HOLD:
+                        return
+                    messages, held = held, None
+                    for held_message in messages:
+                        await send(held_message)
+                    return
+                await send(message)
+
+            await self.app(scope, receive, hold)
+            if held is not None and service.refused:
+                raise SignInRequired  # Gate answers
 
 
 class SignIns(OAuthProvider):
@@ -243,6 +276,8 @@ class SignIns(OAuthProvider):
         self._signer = Signer(key_file)
         self._failures = LoginAttempts(normalize_email(address) for address in allowed)
         self._attempts: dict[str, _Attempt] = {}  # by ID of the authorization request
+        self._requests = 0  # that wait for a login
+        self._logins: set[asyncio.Task[str]] = set()  # running, maybe without a request
         self._codes: dict[str, _Code] = {}
         # "__Host-" binds a cookie to this host and to https (plain http: only the preview)
         self._secure = public_url.startswith("https://")
@@ -448,6 +483,21 @@ class SignIns(OAuthProvider):
         self, authorization: AuthorizationRequest, email: str, password: str
     ) -> str | None:
         """
+        _log_in_or_join(), for at most MAX_RUNNING at the same time. Beyond that, everyone is
+        turned away at once, whatever the address: the answer must not show who is allowed.
+        """
+        if max(self._requests, len(self._logins)) >= MAX_RUNNING:
+            raise TooManyAttempts
+        self._requests += 1
+        try:
+            return await self._log_in_or_join(authorization, email, password)
+        finally:
+            self._requests -= 1
+
+    async def _log_in_or_join(
+        self, authorization: AuthorizationRequest, email: str, password: str
+    ) -> str | None:
+        """
         The address that leads back to Claude, or None if this authorization is already done.
         The same form sent twice gets the same answer from one login. The login runs in its own
         task: a browser that goes away does not stop it from being counted.
@@ -463,10 +513,7 @@ class SignIns(OAuthProvider):
                 return await asyncio.shield(attempt.task)
             await asyncio.wait([attempt.task])  # corrected and sent again: first things first
 
-        now = time.time()
-        for key in [k for k, a in self._attempts.items() if a.expires_at < now]:
-            del self._attempts[key]
-        attempt = _Attempt(form, authorization.expires_at)
+        attempt = _Attempt(form)
         self._attempts[authorization.id] = attempt
 
         async def log_in() -> str:
@@ -476,9 +523,18 @@ class SignIns(OAuthProvider):
                 self._attempts.pop(authorization.id, None)  # may be tried again
                 raise
             attempt.signed_in_at = time.monotonic()
+            # Remembered as long as its page could be sent again
+            asyncio.get_running_loop().call_later(
+                max(0, authorization.expires_at - time.time()),
+                self._attempts.pop,
+                authorization.id,
+                None,
+            )
             return back
 
         attempt.task = asyncio.create_task(log_in())
+        self._logins.add(attempt.task)
+        attempt.task.add_done_callback(self._logins.discard)
         return await asyncio.shield(attempt.task)
 
     async def _log_in(self, authorization: AuthorizationRequest, email: str, password: str) -> str:
@@ -576,10 +632,18 @@ def _tolerant(
     """
     Smooth over two things the handlers of `mcp` are strict about: a client may name a scope
     (none are used here, see _authorize), and a client without a secret may leave it out.
+    And be strict about one they are not: the form of a PKCE verifier.
     """
 
     async def handle(request: Request) -> Response:
         fields = [(k, v) for k, v in (await request.form()).multi_items() if k != "scope"]
+        verifiers = [v for k, v in fields if k == "code_verifier"]
+        if not all(isinstance(v, str) and _VERIFIER.fullmatch(v) for v in verifiers):
+            answer = {
+                "error": "invalid_request",
+                "error_description": "code_verifier must have 43 to 128 characters of RFC 7636",
+            }
+            return JSONResponse(answer, 400, {"Cache-Control": "no-store", "Pragma": "no-cache"})
         if "client_secret" not in dict(fields):
             fields.append(("client_secret", ""))
         request._form = FormData(fields)

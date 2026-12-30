@@ -661,7 +661,7 @@ async def test_space_inside_an_address_is_not_ignored(browser, cookidoo, space):
     answer = await browser.submit(fields, FIRST[0].replace(".", f"{space}."), FIRST[1])
     assert answer.status_code == 403 and login_page.REFUSED in answer.text
     assert cookidoo.requests == []
-    answer = await browser.submit(fields, f"{space}{FIRST[0].upper()}{space}", FIRST[1])
+    answer = await browser.submit(fields, f"{space}{FIRST[0]}{space}", FIRST[1])
     assert answer.status_code == 303
 
 
@@ -752,13 +752,13 @@ async def test_a_login_left_alone_still_takes_its_place(app, browser, monkeypatc
 
 
 async def test_finished_logins_are_forgotten_with_their_page(config, cookidoo, mode, monkeypatch):
-    monkeypatch.setattr(oauth, "REQUEST_TTL", 0.4)
+    monkeypatch.setattr(oauth, "REQUEST_TTL", 1)
     server = accounts_mode.create_server(config)
     async with serving(config, server) as app:
         browser = Browser(app)
         assert (await browser.submit(await browser.open_page(), *FIRST)).status_code == 303
         assert len(server.auth._attempts) == 1
-        await asyncio.sleep(0.5)  # without another login that would clean up
+        await asyncio.sleep(1.1)  # without another login that would clean up
         assert server.auth._attempts == {}
 
 

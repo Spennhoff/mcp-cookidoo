@@ -67,7 +67,9 @@ A server that several people use, each with their own Cookidoo account
   Readable are hashes, times and random IDs. The data folder and the environment together do
   not open an entry. The password is used for one login and not stored.
 - **Tokens for the MCP client.** Access tokens last an hour; renewing replaces both tokens. The
-  replaced ones work for another 60 seconds, in case the answer got lost.
+  replaced ones work for another 60 seconds, in case the answer got lost. Repeating the renewal
+  in that time gives another pair next to the first. As soon as one of the pairs is renewed
+  itself, the others and the token they came from end, so a sign-in always comes back to one line.
 - **Allowed addresses** are checked on every call and every renewal, not only at sign-in.
 - **Renewing the Cookidoo token.** Cookidoo replaces the refresh token each time, so there is
   one renewal at a time per sign-in; it is stored before it is used and finishes even if the
@@ -76,6 +78,12 @@ A server that several people use, each with their own Cookidoo account
   sign-in. Timeouts, network errors, 5xx, 429 and bot protection leave it in place, and the
   tool says that Cookidoo is not available. cookidoo-api does not tell these apart. A refused
   renewal logs the days since the last successful one, and nothing about whose it was.
+- **Refused during a call.** The answer to a tool call starts with status 200 before the tool
+  runs. `OpenAccount` holds it back until there is a result, for 60 seconds at most, and
+  `RefusedCalls` marks a call that failed because the sign-in ended: that call gets the 401. One
+  that worked all the same keeps its answer, because Claude repeats a call after a 401.
+- **Masking.** `redact()` is for answers and knows, during a call, only that person's values;
+  `redact_log()` is for logs and knows everybody's.
 - **Removal.** How long a Cookidoo sign-in lasts without use is not known. An entry whose
   Cookidoo token was not renewed for **180 days** is removed (checked at start and daily).
 

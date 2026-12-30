@@ -121,7 +121,11 @@ class Caches:
 
 
 def normalize_email(email: str) -> str:
-    return "".join(email.split()).lower()
+    """
+    The form in which addresses are compared and counted. Space inside is kept: Cookidoo would
+    get it too, so that is another address, and never one on the list.
+    """
+    return email.strip().lower()
 
 
 # --- The Cookidoo account of the current call ------------------------------------------------
@@ -186,6 +190,8 @@ class AccountService(CookidooService):
         )
         self._api_client, self._session = client, session
         self._caches, self._outage = caches, outage
+        self.ended = False  # Cookidoo refused to renew the sign-in during this call
+        self.refused = False  # and the call failed: the person has to sign in again
         self._cooking_history_path = caches.cooking_history_path
         self._catalog = caches.catalog
         self._catalog_time, self._catalog_ttl = caches.catalog_time, caches.catalog_ttl
@@ -413,7 +419,8 @@ class Accounts:
     async def open(self, access_token: str) -> AsyncIterator[AccountService]:
         """
         Handle a request as the person this token belongs to: inside, the tools use a service
-        for their account. If Cookidoo is not available, calls on the service say so.
+        for their account. If Cookidoo is not available, calls on the service say so. Errors
+        for the person are masked with their own values only.
         Raises the same errors as authorize().
         """
         self._sweep_if_due()
@@ -426,7 +433,11 @@ class Accounts:
             )
 
             async def renew(used_token: str) -> CookidooAuthData:
-                renewed = await self._renew_tokens(entry, used_token)
+                try:
+                    renewed = await self._renew_tokens(entry, used_token)
+                except SignInRequired:
+                    service.ended = True
+                    raise
                 secrets.add(renewed.access_token, renewed.refresh_token)
                 return renewed
 
@@ -441,7 +452,8 @@ class Accounts:
             service = AccountService(client, session, self._caches_of(entry.id), outage)
             reset = _current.set(service)
             try:
-                yield service
+                with secrets.for_answers():
+                    yield service
             finally:
                 _current.reset(reset)
                 await service.close()
