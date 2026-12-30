@@ -59,6 +59,7 @@ DEFAULT_LIFETIME = 43200  # seconds, if Cookidoo does not say how long an access
 OUTAGE_PAUSE = 5  # seconds a failed renewal is not repeated: one request must not wait twice
 CACHE_TTL = 3600  # seconds the endpoint paths found on Cookidoo are reused
 MAX_CACHES = 32
+READING = {"GET", "HEAD", "OPTIONS"}  # requests that change nothing
 
 # Errors of the token endpoint that say: this refresh token is no longer good
 REFUSED_ERRORS = {"invalid_grant", "invalid_token", "token_inactive"}
@@ -191,12 +192,45 @@ class AccountService(CookidooService):
         self._api_client, self._session = client, session
         self._caches, self._outage = caches, outage
         self.ended = False  # Cookidoo refused to renew the sign-in during this call
-        self.refused = False  # and the call failed: the person has to sign in again
+        self.refused = False  # and the call failed without changing anything: answered with 401
+        self._writes = 0  # requests that changed something, or may have
+        session.trace_configs.append(self._count_writes())
         self._cooking_history_path = caches.cooking_history_path
         self._catalog = caches.catalog
         self._catalog_time, self._catalog_ttl = caches.catalog_time, caches.catalog_ttl
         if caches.endpoints:
             client._endpoint_overrides, client._endpoints_resolved = caches.endpoints, True
+
+    @property
+    def wrote(self) -> bool:
+        """Whether this call changed something at Cookidoo, or may have."""
+        return self._writes > 0
+
+    def _count_writes(self) -> TraceConfig:
+        """
+        Watches every request of this call. One that could change something counts from its
+        start, whatever becomes of it (an error, no answer), except when the answer is a 401:
+        then Cookidoo did not carry it out.
+        """
+
+        async def on_start(session: Any, context: Any, params: Any) -> None:
+            if params.method.upper() not in READING:
+                self._writes += 1
+
+        async def on_end(session: Any, context: Any, params: Any) -> None:
+            response = params.response
+            if (
+                params.method.upper() not in READING
+                and response.status == 401
+                and not response.history  # not the answer to a redirect that followed
+            ):
+                self._writes -= 1
+
+        trace = TraceConfig()
+        trace.on_request_start.append(on_start)
+        trace.on_request_end.append(on_end)
+        trace.freeze()
+        return trace
 
     async def client(self) -> Cookidoo:
         if self._api_client is None:  # the call is over

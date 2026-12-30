@@ -141,7 +141,8 @@ class PeopleTools(Transform):
 class RefusedCalls(Middleware):
     """
     Marks a call that failed after Cookidoo ended the sign-in; oauth.OpenAccount answers it with
-    401. A call that worked all the same keeps its answer: after a 401, Claude repeats it.
+    401. A call that worked all the same, or had already changed something, keeps its answer: that
+    says what was done, and a call answered with 401 may be repeated.
     """
 
     async def on_call_tool(
@@ -153,7 +154,7 @@ class RefusedCalls(Middleware):
             return await call_next(context)
         except Exception:
             service = current_service()
-            if service is not None and service.ended:
+            if service is not None and service.ended and not service.wrote:
                 service.refused = True
             raise
 

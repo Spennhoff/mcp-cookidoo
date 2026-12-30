@@ -79,9 +79,15 @@ A server that several people use, each with their own Cookidoo account
   tool says that Cookidoo is not available. cookidoo-api does not tell these apart. A refused
   renewal logs the days since the last successful one, and nothing about whose it was.
 - **Refused during a call.** The answer to a tool call starts with status 200 before the tool
-  runs. `OpenAccount` holds it back until there is a result, for 60 seconds at most, and
-  `RefusedCalls` marks a call that failed because the sign-in ended: that call gets the 401. One
-  that worked all the same keeps its answer, because Claude repeats a call after a 401.
+  runs. `OpenAccount` holds it back until there is a result, and `RefusedCalls` marks a call that
+  failed because the sign-in ended: that call gets the 401. Two kinds of call keep the tool's
+  message, and only the next one gets the 401:
+  - One that worked all the same or had already changed something at Cookidoo. The message says
+    what was done (e.g. the ID of a recipe created but not filled), and repeating the call after a
+    401 would do it twice. `AccountService` watches its session for this: every request but a
+    reading one counts, also with an error or no answer, unless Cookidoo answered it with 401.
+  - One that takes longer than 60 seconds. Its answer has started by then, so that a proxy does not
+    give up, and the status can no longer change.
 - **Masking.** `redact()` is for answers and knows, during a call, only that person's values;
   `redact_log()` is for logs and knows everybody's.
 - **Removal.** How long a Cookidoo sign-in lasts without use is not known. An entry whose
