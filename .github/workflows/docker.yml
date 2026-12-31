@@ -101,4 +101,4 @@ jobs:
         env:
           DIGEST: ${{ steps.push.outputs.digest }}
           IMAGE: ghcr.io/${{ github.repository }}
-        run: cosign sign --yes "$IMAGE@$DIGEST"
+        run: cosign sign --yes "${IMAGE,,}@$DIGEST" # image names are lowercase

@@ -24,6 +24,7 @@
   masked like every other log line
 - `add_to_meal_plan` and `add_recipes_to_shopping_list` with `servings`: an error while looking
   up the serving sizes is redacted like the other tool errors
+- The Docker workflow could not sign the image when the repository owner's name has capital letters
 
 ### Changed
 - When Cookidoo refuses a change to a custom recipe, the error names the fields that were sent
