@@ -6,7 +6,9 @@ sanitized fixtures in tests/fixtures/, returns the library's own dataclasses, re
 and can be told to fail. Fixtures contain no real names, e-mail addresses or IDs.
 """
 
+import base64
 import json
+import logging
 import socket
 from dataclasses import replace
 from datetime import date
@@ -36,8 +38,13 @@ from yarl import URL
 import cookidoo_service
 import server
 from cookidoo_service import CookidooService, CookidooSettings
+from tests.fake_cookidoo import Account, CookidooServer
 
 FIXTURES = Path(__file__).parent / "fixtures"
+
+# Two people with a Cookidoo account on tests/fake_cookidoo.py
+FIRST = ("first.person@example.com", "first-password-0001")
+SECOND = ("second.person@example.com", "second-password-0002")
 
 
 def load(name: str) -> dict:
@@ -391,3 +398,57 @@ async def run(tool: str, **args: Any) -> str:
     async with Client(server.mcp) as client:
         result = await client.call_tool(tool, args)
         return result.content[0].text  # type: ignore[union-attr]
+
+
+# --- Several people on one server ------------------------------------------------------------
+
+
+@pytest.fixture
+async def cookidoo(offline, monkeypatch):
+    fake = CookidooServer(
+        Account(*FIRST, item="Apples of the first", modes=("dough", "turbo")),
+        Account(*SECOND, item="Pears of the second", modes=("blend", "warm_up")),
+    )
+    await fake.start()
+    fake.redirect_library(monkeypatch.setattr)
+    yield fake
+    if fake.gate:
+        fake.gate.set()
+    await fake.server.close()
+
+
+@pytest.fixture
+def mode(monkeypatch):
+    """The server in the mode for several accounts; no account of its own to fall back to."""
+    monkeypatch.setattr(server, "_accounts_mode", False)
+    monkeypatch.setattr(server, "_cookidoo_service", None)
+    monkeypatch.setenv("COOKIDOO_EMAIL", "owner@example.com")
+    monkeypatch.setenv("COOKIDOO_PASSWORD", "owner-password-0001")
+    server.use_accounts()
+
+
+@pytest.fixture
+def every_log():
+    """Every record of every logger, at DEBUG, with all its fields."""
+    records: list[str] = []
+
+    class Collect(logging.Handler):
+        def emit(self, record):
+            records.append(f"{record.__dict__} {self.format(record)}")
+
+    handler = Collect()
+    loggers = [logging.getLogger(), *map(logging.getLogger, ("fastmcp", "mcp", "cookidoo_api"))]
+    before = [(logger, logger.level) for logger in loggers]
+    for logger in loggers:
+        logger.setLevel(logging.DEBUG)
+        logger.addHandler(handler)
+    yield records
+    for logger, level in before:
+        logger.setLevel(level)
+        logger.removeHandler(handler)
+
+
+def forms(value: str) -> list[str]:
+    """A secret as it might be written: plain, base64, hex."""
+    raw = value.encode()
+    return [value, base64.b64encode(raw).decode().rstrip("="), raw.hex()]

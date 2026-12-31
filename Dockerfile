@@ -21,13 +21,14 @@ RUN apk upgrade --no-cache
 WORKDIR /app
 COPY --from=build /app/.venv /app/.venv
 # Only the server modules and the prompt templates; no tests, no .env
-COPY pyproject.toml server.py backup.py cookidoo_service.py guided.py schemas.py security.py recipe_images.py devices.py prompt.md prompt_FR.md prompt_DE.md ./
+COPY pyproject.toml server.py accounts.py account_store.py accounts_mode.py oauth.py login_page.py login_attempts.py backup.py cookidoo_service.py guided.py schemas.py security.py recipe_images.py devices.py prompt.md prompt_FR.md prompt_DE.md ./
 COPY tools/*.py ./tools/
 
 # MCP Registry: proves this image belongs to the server.json entry of the same name
 LABEL io.modelcontextprotocol.server.name="io.github.herp75/mcp-cookidoo"
 
-RUN adduser -S -D -H -u 10001 app
+# /data is only used with COOKIDOO_MCP_DATA_DIR=/data: a new volume mounted there belongs to app
+RUN adduser -S -D -H -u 10001 app && install -d -o app -m 700 /data
 USER app
 
 # Credentials come from the runtime environment (docker run -e / --env-file), never baked in.

@@ -4,6 +4,7 @@ import asyncio
 
 from fastmcp.exceptions import ToolError
 
+from security import tool_error
 from tools.common import service
 
 SCALED_COPY_NOTE = (
@@ -49,7 +50,12 @@ async def recipes_for_servings(
     """
     if servings is None or not recipe_ids:
         return recipe_ids, []
-    results = await asyncio.gather(*(_resolve_one(r, servings) for r in recipe_ids))
+    try:
+        results = await asyncio.gather(*(_resolve_one(r, servings) for r in recipe_ids))
+    except ToolError:
+        raise
+    except Exception as e:
+        raise tool_error("Failed to look up the serving sizes, nothing was added", e) from e
     missing = [why for _, why in results if why]
     if missing:
         raise ToolError(

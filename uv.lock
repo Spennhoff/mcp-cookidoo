@@ -427,6 +427,7 @@ version = "2.3.1"
 source = { virtual = "." }
 dependencies = [
     { name = "cookidoo-api" },
+    { name = "cryptography" },
     { name = "fastmcp" },
     { name = "pillow" },
     { name = "pydantic" },
@@ -446,6 +447,7 @@ dev = [
 [package.metadata]
 requires-dist = [
     { name = "cookidoo-api", specifier = ">=0.19,<0.20" },
+    { name = "cryptography", specifier = ">=50.0,<51" },
     { name = "fastmcp", specifier = ">=4.2.0,<5" },
     { name = "pillow", specifier = ">=13,<14" },
     { name = "pydantic", specifier = ">=2.14.3" },
