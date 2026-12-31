@@ -14,6 +14,7 @@ on:
       - .github/workflows/docker.yml
   pull_request:
     paths: *image-paths
+  workflow_dispatch: # by hand; publishes the edge image from main only
   workflow_call: # release images, from release.yml on a v* tag
 
 permissions:
@@ -24,8 +25,9 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
-  # Push from version tags (via release.yml) and from main (edge); PRs only build and scan
-  PUBLISH: ${{ github.event_name == 'push' && (startsWith(github.ref, 'refs/tags/v') || github.ref == 'refs/heads/main') }}
+  # Push from version tags (via release.yml) and from main (edge, also by hand); PRs and manual
+  # runs on any other ref only build and scan
+  PUBLISH: ${{ github.event_name == 'push' && (startsWith(github.ref, 'refs/tags/v') || github.ref == 'refs/heads/main') || github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' }}
 
 jobs:
   build:
